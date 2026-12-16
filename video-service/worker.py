@@ -8,7 +8,7 @@ import json, os, shutil, sys, time, traceback, urllib.request, urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import ai, edit
+import ai, edit, generate
 
 URL = os.environ["BACKEND_URL"]
 SECRET = os.environ["WORKER_SECRET"]
@@ -96,7 +96,11 @@ def process(job, drive):
     order = {"request": job.get("request", ""), "formats": job.get("formats") or ["reels"],
              "quality": job.get("quality", "hd"), "name": "nachman-" + jid,
              "music_library": [f["name"] for f in job.get("music_library", [])]}
-    recipe = ai.make_recipe(order, media, log=lambda m: print(f"[{jid}] {m}", flush=True))
+    if generate.is_generate_order(media, order["request"]):   # no materials, only an idea -> make the video
+        prog(12, "כותב תסריט ומכין תמונות וקריינות")
+        recipe = generate.make_recipe(order, media, log=lambda m: print(f"[{jid}] {m}", flush=True))
+    else:
+        recipe = ai.make_recipe(order, media, log=lambda m: print(f"[{jid}] {m}", flush=True))
     json.dump(recipe, open(os.path.join(d, "recipe.json"), "w"), ensure_ascii=False, indent=1)
     n_fmt = len(recipe["formats"]); done = [0]
 
