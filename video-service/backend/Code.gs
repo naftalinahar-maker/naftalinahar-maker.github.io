@@ -181,10 +181,7 @@ function submit(b) {
   if (!n) throw new Error('הקבצים עוד לא הגיעו');
   if (r.v[idx('status')] === 'uploading') setF(r, { status: 'queued', progress: 1, message: STATUS_HE.queued });
   dispatchWorker();
-  var o = rowObj(r), s = settings();
-  MailApp.sendEmail({ to: s.owner_email, subject: 'הזמנת עריכה חדשה ' + o.id + ' – ' + o.name,
-    htmlBody: 'לקוח: ' + o.name + ' (' + o.email + ', ' + o.phone + ')<br>בקשה: ' + o.request + '<br>פורמטים: ' + o.formats + ' · ' + o.quality +
-      '<br>' + n + ' קבצים. העריכה מתחילה אוטומטית.' });
+  // no e-mail to the owner for new orders (owner asked); the 'customer says they paid' e-mails stay
   return { ok: true };
 }
 
