@@ -136,7 +136,8 @@ Rules:
   scenes use tasteful transitions (fade, smoothleft, circleopen, slideup, dissolve, zoomin, fadewhite, hblur,
   coverleft, radial). Vary them; avoid gimmicky ones unless the customer wants a playful style.
 - Effects: use sparingly and with purpose: zoom_in / punch_in to emphasise an important sentence, flash on a
-  beat or reveal, slowmo for a beautiful moment, freeze_end before a title, bw/sepia for memories.
+  beat or reveal, slowmo for a beautiful moment, freeze_end before a title, bw/sepia for memories,
+  stabilize for a clip that is visibly shaky (handheld walking, running) - not for steady shots.
 - look: one colour grade for the whole video (natural is a safe default; cinematic for events/weddings,
   warm for family/food, vivid for social media).
 - Subtitles: almost always true when there is speech (most viewers watch muted). "words" style for vertical

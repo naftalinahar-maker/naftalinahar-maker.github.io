@@ -47,6 +47,8 @@ IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MID = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "12"]
 FINAL = {"hd": ["-preset", "medium", "-crf", "17"], "4k": ["-preset", "fast", "-crf", "18"]}
 ENH = ""
+# every video clip gets a gentle clean-up: phone-noise reduction + a touch of sharpness
+VCLEAN = "hqdn3d=1.5:1.5:5:5,unsharp=5:5:0.45:3:3:0"
 
 TRANSITIONS = ("fade fadeblack fadewhite fadegrays dissolve wipeleft wiperight wipeup wipedown slideleft slideright "
                "slideup slidedown smoothleft smoothright smoothup smoothdown circleopen circleclose circlecrop rectcrop "
@@ -86,7 +88,7 @@ EFFECTS = {
     "vignette": "vignette=PI/4",
     "glow": "split[g1][g2];[g2]gblur=sigma=18[g3];[g1][g3]blend=all_mode=screen:all_opacity=0.3",
     "rgb_split": "rgbashift=rh=-6:bh=6",
-    "slowmo": None, "fast": None, "freeze_end": None, "ken_burns": None,  # handled in code
+    "slowmo": None, "fast": None, "freeze_end": None, "ken_burns": None, "stabilize": None,  # handled in code
 }
 
 
@@ -208,6 +210,16 @@ def norm_clip(clip, base, W, H, r, tmp, idx):
         d = max(0.1, ee - ss)
         od = d / speed
         fitc = fit_chain(fit, sw, sh, W, H, src, ss, d, tmp, idx)
+        if "stabilize" in eff:  # two passes: measure the shake, then smooth it out
+            trf = os.path.join(tmp, f"st{idx}.trf")
+            try:
+                run(["ffmpeg", "-y", "-ss", str(ss), "-t", str(d), "-i", src, "-vf",
+                     f"vidstabdetect=shakiness=6:accuracy=12:result='{ffpath(trf)}'", "-f", "null", "-"])
+                fitc = f"vidstabtransform=input='{ffpath(trf)}':smoothing=18:zoom=4:optzoom=0,{fitc}"
+            except SystemExit:
+                pass
+        if r.get("enhance_video", True) and VCLEAN:
+            fitc = f"{VCLEAN},{fitc}"
         fx = effect_chain(eff, W, H, od)
         tail = ""
         if "freeze_end" in eff:
@@ -504,7 +516,8 @@ def preview(video, W, H, out):
 
 def render(r, base, outdir, make_preview=False, log=print):
     global ENH
-    ENH = ",highpass=f=70,afftdn=nf=-25" if r.get("enhance_audio", True) else ""
+    ENH = (",highpass=f=70,afftdn=nf=-25,acompressor=threshold=-21dB:ratio=2.5:attack=8:release=150:makeup=2,"
+           "equalizer=f=3200:t=q:w=1.3:g=2" if r.get("enhance_audio", True) else "")
     q = "4k" if str(r.get("quality", "hd")).lower() in ("4k", "uhd", "2160") else "hd"
     mult = 2 if q == "4k" else 1
     os.makedirs(outdir, exist_ok=True)
