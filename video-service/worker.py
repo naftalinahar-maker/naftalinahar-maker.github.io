@@ -80,6 +80,16 @@ def process(job, drive):
     prog(3, "מוריד את החומרים")
     for f in job["files"]:
         drive.download(f["id"], os.path.join(media, f["name"]))
+    # pieces uploaded through the fallback path: name.__part00000, name.__part00001 ...
+    parts = {}
+    for n in sorted(os.listdir(media)):
+        m = __import__("re").match(r"(.+)\.__part(\d+)$", n)
+        if m: parts.setdefault(m.group(1), []).append(n)
+    for name, ps in parts.items():
+        with open(os.path.join(media, name), "wb") as out_f:
+            for pn in sorted(ps):
+                with open(os.path.join(media, pn), "rb") as pf: shutil.copyfileobj(pf, out_f, 8 << 20)
+                os.remove(os.path.join(media, pn))
     for f in job.get("music_library", []):
         drive.download(f["id"], os.path.join(media, "_library", f["name"]))
     prog(10, "הבינה המלאכותית צופה בחומרים ומתכננת את העריכה")

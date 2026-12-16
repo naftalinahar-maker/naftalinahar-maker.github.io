@@ -30,9 +30,10 @@ function setup() {
     t.getRange(1, 1, 1, 7).setValues([['date', 'orderId', 'name', 'text', 'stars', 'approved', 'format']]).setFontWeight('bold');
     t.setFrozenRows(1); t.setRightToLeft(true);
     var s = ss.insertSheet('Settings');
-    s.getRange(1, 1, 8, 2).setValues([
+    s.getRange(1, 1, 9, 2).setValues([
       ['key', 'value'],
       ['price', '20'],
+      ['paypal_client_id', ''],
       ['bit_link', ''],
       ['paybox_link', ''],
       ['phone_for_payment', '058-448-8148'],
@@ -107,8 +108,10 @@ function doPost(e) {
     if (a === 'create') return json(create(b));
     if (a === 'more_uploads') return json(moreUploads(b));
     if (a === 'submit') return json(submit(b));
+    if (a === 'chunk') return json(chunk(b));
     if (a === 'status') return json(status(b));
     if (a === 'paid_claim') return json(paidClaim(b));
+    if (a === 'paypal_verify') return json(paypalVerify(b));
     if (a === 'testimonial') return json(testimonial(b));
     if (a && a.indexOf('worker_') === 0) {
       if (b.secret !== prop('WORKER_SECRET')) return json({ ok: false, error: 'forbidden' });
@@ -157,6 +160,15 @@ function moreUploads(b) { // fresh session URLs (e.g. after a page reload)
   return { ok: true, uploads: (b.files || []).map(function (f) { return { name: f.name, url: uploadSession(r.v[idx('folderId')], f, b.origin) }; }) };
 }
 
+function chunk(b) { // fallback upload path: pieces are stored as separate files and joined by the worker
+  var r = findRow(b.id); auth(r, b.token);
+  if (r.v[idx('status')] !== 'uploading') throw new Error('ההזמנה כבר נשלחה');
+  var name = clean(b.name, 120).replace(/[\/\\]/g, '_') + '.__part' + ('0000' + Number(b.index)).slice(-5);
+  var blob = Utilities.newBlob(Utilities.base64Decode(b.data), 'application/octet-stream', name);
+  DriveApp.getFolderById(r.v[idx('folderId')]).createFile(blob);
+  return { ok: true };
+}
+
 function submit(b) {
   var r = findRow(b.id); auth(r, b.token);
   var n = 0, it = DriveApp.getFolderById(r.v[idx('folderId')]).getFiles();
@@ -202,7 +214,8 @@ function status(b) {
     ok: true, id: o.id, name: o.name, status: o.status, statusText: STATUS_HE[o.status] || o.status,
     progress: Number(o.progress || 0), message: o.message, summary: o.summary, paid: paid, claimed: !!o.paidClaim,
     reviewed: !!o.review, price: Number(s.price || 20),
-    pay: { bit: s.bit_link, paybox: s.paybox_link, phone: s.phone_for_payment },
+    pay: { bit: s.bit_link, paybox: s.paybox_link, phone: s.phone_for_payment,
+      paypal: prop('PAYPAL_SECRET', '') ? s.paypal_client_id : '' },
     outputs: outs.map(function (x) {
       return { format: x.format, duration: x.duration, width: x.width, height: x.height,
         preview: driveUrl(x.previewId, 'preview'), thumb: driveUrl(x.thumbId, 'thumb'),
@@ -222,6 +235,28 @@ function paidClaim(b) {
         '<a href="' + link + '" style="font-size:20px;background:#1f8a4c;color:#fff;padding:12px 22px;border-radius:10px;text-decoration:none">✅ התשלום הגיע – שלח לו את הסרט</a>' +
         '<br><br>(אפשר גם לסמן V בעמודה paid בגיליון)' });
   }
+  return { ok: true };
+}
+
+// PayPal: the page captures the payment with PayPal's button, then we check it with PayPal's API.
+function paypalVerify(b) {
+  var r = findRow(b.id); auth(r, b.token);
+  var s = settings(), cid = s.paypal_client_id, sec = prop('PAYPAL_SECRET', '');
+  if (!cid || !sec) throw new Error('PayPal לא מוגדר');
+  var api = prop('PAYPAL_API', 'https://api-m.paypal.com');
+  var tk = JSON.parse(UrlFetchApp.fetch(api + '/v1/oauth2/token', {
+    method: 'post', payload: 'grant_type=client_credentials',
+    headers: { Authorization: 'Basic ' + Utilities.base64Encode(cid + ':' + sec) } }).getContentText()).access_token;
+  var od = JSON.parse(UrlFetchApp.fetch(api + '/v2/checkout/orders/' + encodeURIComponent(String(b.orderID)), {
+    headers: { Authorization: 'Bearer ' + tk }, muteHttpExceptions: true }).getContentText());
+  var pu = (od.purchase_units || [])[0] || {};
+  var cap = (((pu.payments || {}).captures) || [])[0] || {};
+  var amt = cap.amount || pu.amount || {};
+  var ok = od.status === 'COMPLETED' && cap.status === 'COMPLETED' && String(pu.custom_id) === String(r.v[0]) &&
+    amt.currency_code === 'ILS' && Number(amt.value) >= Number(s.price || 20);
+  if (!ok) throw new Error('התשלום לא אושר ב-PayPal');
+  setF(r, { paid: true, paidClaim: 'PayPal ' + cap.id });
+  maybeDeliver(r);
   return { ok: true };
 }
 
