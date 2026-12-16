@@ -1,0 +1,5 @@
+google-genai>=1.30
+opencv-python-headless>=4.9,<5
+ai-edge-litert>=1.2
+numpy
+pillow
