@@ -227,15 +227,16 @@ function status(b) {
   };
 }
 
-function paidClaim(b) { // customer says they paid: the full video is released right away (owner chose trust mode)
+function paidClaim(b) {
   var r = findRow(b.id); auth(r, b.token);
   if (!r.v[idx('paidClaim')]) {
-    setF(r, { paid: true, paidClaim: clean(b.method, 20) + ' ' + Utilities.formatDate(new Date(), 'Asia/Jerusalem', 'dd/MM HH:mm') });
-    maybeDeliver(r);
+    setF(r, { paidClaim: clean(b.method, 20) + ' ' + Utilities.formatDate(new Date(), 'Asia/Jerusalem', 'dd/MM HH:mm') });
     var o = rowObj(r), s = settings();
-    MailApp.sendEmail({ to: s.owner_email, subject: '💰 ' + o.name + ' שילם ' + s.price + ' ₪ (' + clean(b.method, 20) + ') – הסרט נשלח',
-      htmlBody: 'הזמנה ' + o.id + ' – ' + o.name + (o.phone ? ' (' + o.phone + ')' : '') + '.<br>' +
-        'הלקוח לחץ "שילמתי" והסרט המלא שוחרר לו אוטומטית.<br>אין צורך לעשות כלום. אם תרצה, הצץ בביט/פייבוקס שהכסף הגיע.' });
+    var link = ScriptApp.getService().getUrl() + '?action=owner_paid&id=' + o.id + '&k=' + prop('OWNER_KEY');
+    MailApp.sendEmail({ to: s.owner_email, subject: '💰 ' + o.name + ' אומר ששילם ' + s.price + ' ₪ (' + clean(b.method, 20) + ')',
+      htmlBody: 'הזמנה ' + o.id + ' – ' + o.name + ' (' + o.phone + ').<br>בדוק בביט/פייבוקס שהכסף הגיע, ואז לחץ:<br><br>' +
+        '<a href="' + link + '" style="font-size:20px;background:#1f8a4c;color:#fff;padding:12px 22px;border-radius:10px;text-decoration:none">✅ התשלום הגיע – שלח לו את הסרט</a>' +
+        '<br><br>(אפשר גם לסמן V בעמודה paid בגיליון)' });
   }
   return { ok: true };
 }
