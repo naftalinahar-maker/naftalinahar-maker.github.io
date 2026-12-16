@@ -145,7 +145,7 @@ function uploadSession(folderId, f, origin) {
 function create(b) {
   var files = (b.files || []).slice(0, 60);
   if (!files.length) throw new Error('לא נבחרו קבצים');
-  if (!/^\S+@\S+\.\S+$/.test(b.email || '')) throw new Error('כתובת מייל לא תקינה');
+  if (b.email && !/^\S+@\S+\.\S+$/.test(b.email)) throw new Error('כתובת מייל לא תקינה'); // e-mail is optional: the video shows on the site
   var total = files.reduce(function (s, f) { return s + Number(f.size || 0); }, 0);
   if (total > MAX_TOTAL_BYTES) throw new Error('הקבצים גדולים מדי (עד 12GB להזמנה)');
   var id = Utilities.formatDate(new Date(), 'Asia/Jerusalem', 'yyMMdd') + '-' + Math.random().toString(36).slice(2, 7);
@@ -285,7 +285,7 @@ function maybeDeliver(r) {
   var links = outs.map(function (x) {
     return '<li><b>' + x.format + '</b>: <a href="' + driveUrl(x.videoId) + '">הורדת הסרט</a> · <a href="' + driveUrl(x.thumbId) + '">תמונה ממוזערת</a></li>';
   }).join('');
-  MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך מוכן להורדה – נחמן הפקות',
+  if (o.email) MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך מוכן להורדה – נחמן הפקות',
     htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px">שלום ' + o.name + ',<br>תודה על התשלום! הסרט המלא באיכות מלאה:<ul>' + links +
       '</ul>הקישורים פעילים 30 יום.<br><br>⭐ נהנית? נשמח מאוד להמלצה קצרה (לוקח 20 שניות):<br><a href="' + orderUrl(o) + '&review=1">כתיבת המלצה</a><br><br>נחמן הפקות</div>' });
 }
@@ -352,7 +352,7 @@ function worker(a, b) {
     });
     setF(r2, { status: 'ready', progress: 100, message: STATUS_HE.ready, outputs: JSON.stringify(b.outputs || []), summary: clean(b.summary, 1000) });
     var o = rowObj(r2), s = settings();
-    MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך ערוך! צפו בתצוגה מקדימה',
+    if (o.email) MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך ערוך! צפו בתצוגה מקדימה',
       htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px">שלום ' + o.name + ',<br>העריכה הסתיימה. ' + clean(b.summary, 600) +
         '<br><br><a href="' + orderUrl(o) + '" style="font-size:18px">לצפייה בתצוגה המקדימה ולתשלום (' + s.price + ' ₪)</a><br><br>נחמן הפקות</div>' });
     maybeDeliver(r2);
