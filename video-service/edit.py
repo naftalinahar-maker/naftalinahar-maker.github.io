@@ -468,20 +468,38 @@ def thumbnail(video, r, base, W, H, tmp, out):
 
 
 def preview(video, W, H, out):
-    """Small watermarked copy the customer sees before paying."""
+    """Watermarked copy the customer sees before paying: a small semi-transparent stamp that jumps
+    to a new place every few seconds (owner wants it small, moving, not hiding the video)."""
     pw, ph = (720, int(720 * H / W)) if W <= H else (int(720 * W / H), 720)
     pw -= pw % 2; ph -= ph % 2
-    fontfile = os.path.join(FONTS, "Heebo-900.ttf")
-    txtfile = os.path.join(os.path.dirname(out), ".wm.txt")
-    open(txtfile, "w", encoding="utf-8").write("‏" + "נחמן הפקות · תצוגה מקדימה" + "‏")
-    vf = (f"scale={pw}:{ph},drawtext=fontfile='{ffpath(fontfile)}':textfile='{ffpath(txtfile)}':"
-          f"fontsize={int(min(pw, ph) / 14)}:fontcolor=white@0.45:borderw=2:bordercolor=black@0.35:"
-          f"x=(w-tw)/2:y=(h-th)/2+(h/4)*sin(t/6),"
-          f"drawtext=fontfile='{ffpath(fontfile)}':textfile='{ffpath(txtfile)}':fontsize={int(min(pw, ph) / 22)}:"
-          f"fontcolor=white@0.35:x=(w-tw)/2:y=h*0.12")
+    dur = probe(video)[0] or 1
+    rlm = "\u200f"
+    small = rlm + "נחמן הפקות · תצוגה מקדימה" + rlm
+    big = rlm + "תצוגה מקדימה" + rlm + "\\N" + rlm + "נחמן הפקות" + rlm
+    fs_small = max(18, int(min(pw, ph) / 20)); fs_big = max(22, int(min(pw, ph) / 16))
+    head = (f"[Script Info]\nScriptType: v4.00+\nPlayResX: {pw}\nPlayResY: {ph}\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: Grid,Heebo Black,{fs_small},&HA0FFFFFF,&H00FFFFFF,&HC0000000,&H00000000,0,0,0,0,100,100,0,0,1,1.2,0,5,0,0,0,-1\n"
+            f"Style: Big,Heebo Black,{fs_big},&H40FFFFFF,&H00FFFFFF,&H80000000,&H00000000,0,0,0,0,100,100,0,0,1,3,0,5,0,0,0,-1\n"
+            "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    ev = []
+    end = ass_time(dur + 1)
+    # a small stamp that jumps to a new spot every 3 seconds, so it can't be cropped out but hides little
+    spots = [(0.25, 0.2), (0.75, 0.8), (0.75, 0.2), (0.5, 0.3), (0.8, 0.5), (0.25, 0.4), (0.75, 0.4)]  # away from subtitles (center/bottom)
+    t, k = 0.0, 0
+    while t < dur:
+        fx, fy = spots[k % len(spots)]; k += 1
+        ev.append(f"Dialogue: 2,{ass_time(t)},{ass_time(min(dur + 1, t + 3))},Big,,0,0,0,,"
+                  f"{{\\pos({int(pw * fx)},{int(ph * fy)})\\frz{-12 if k % 2 else 12}\\fad(200,200)}}{big}")
+        t += 3
+    ass = os.path.join(os.path.dirname(out) or ".", ".wm.ass")
+    open(ass, "w", encoding="utf-8").write(head + "\n".join(ev) + "\n")
+    vf = f"scale={pw}:{ph},subtitles='{ffpath(ass)}':fontsdir='{ffpath(FONTS)}'"
     run(["ffmpeg", "-y", "-i", video, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
          "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out])
-    os.remove(txtfile)
+    os.remove(ass)
 
 
 def render(r, base, outdir, make_preview=False, log=print):

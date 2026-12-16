@@ -92,6 +92,7 @@ function doGet(e) {
     if (p.action === 'public') return json(publicData());
     if (p.action === 'status') return json(status(p));
     if (p.action === 'owner_paid') return ownerPaid(p);
+    if (p.action === 'owner_pkg') return ownerPkg(p);
     if (p.action === 'queue') { // tiny public check so the worker only starts when there is work
       var q = sheet().getDataRange().getValues().filter(function (x) { return x[idx('status')] === 'queued'; }).length;
       return json({ ok: true, queued: q });
@@ -113,6 +114,9 @@ function doPost(e) {
     if (a === 'paid_claim') return json(paidClaim(b));
     if (a === 'paypal_verify') return json(paypalVerify(b));
     if (a === 'testimonial') return json(testimonial(b));
+    if (a === 'pkg_buy') return json(pkgBuy(b));
+    if (a === 'pkg_claim') return json(pkgClaim(b));
+    if (a === 'pkg_check') return json(pkgCheck(b));
     if (a && a.indexOf('worker_') === 0) {
       if (b.secret !== prop('WORKER_SECRET')) return json({ ok: false, error: 'forbidden' });
       return json(worker(a, b));
@@ -141,17 +145,18 @@ function uploadSession(folderId, f, origin) {
 function create(b) {
   var files = (b.files || []).slice(0, 60);
   if (!files.length) throw new Error('לא נבחרו קבצים');
-  if (!/^\S+@\S+\.\S+$/.test(b.email || '')) throw new Error('כתובת מייל לא תקינה');
+  if (b.email && !/^\S+@\S+\.\S+$/.test(b.email)) throw new Error('כתובת מייל לא תקינה'); // e-mail is optional: the video shows on the site
   var total = files.reduce(function (s, f) { return s + Number(f.size || 0); }, 0);
   if (total > MAX_TOTAL_BYTES) throw new Error('הקבצים גדולים מדי (עד 12GB להזמנה)');
   var id = Utilities.formatDate(new Date(), 'Asia/Jerusalem', 'yyMMdd') + '-' + Math.random().toString(36).slice(2, 7);
   var token = Utilities.getUuid().replace(/-/g, '');
+  var pkg = b.pkg ? usePkg(b.pkg, id) : '';
   var folder = DriveApp.getFolderById(prop('ROOT_ID')).createFolder(id + ' ' + clean(b.name, 40));
   var formats = (b.formats || ['reels']).filter(function (f) { return /^(reels|story|tiktok|youtube|square|portrait)$/.test(f); });
   var uploads = files.map(function (f) { return { name: f.name, url: uploadSession(folder.getId(), f, b.origin) }; });
   sheet().appendRow([id, new Date(), clean(b.name, 80), clean(b.email, 120), clean(b.phone, 30), clean(b.request, 4000),
     (formats.length ? formats : ['reels']).join(','), b.quality === '4k' ? '4k' : 'hd', 'uploading', 0, STATUS_HE.uploading,
-    folder.getId(), token, '', '', false, '', '', '', '', new Date()]);
+    folder.getId(), token, '', '', !!pkg, pkg ? 'חבילה ' + pkg : '', '', '', '', new Date()]);
   return { ok: true, id: id, token: token, uploads: uploads };
 }
 
@@ -176,10 +181,7 @@ function submit(b) {
   if (!n) throw new Error('הקבצים עוד לא הגיעו');
   if (r.v[idx('status')] === 'uploading') setF(r, { status: 'queued', progress: 1, message: STATUS_HE.queued });
   dispatchWorker();
-  var o = rowObj(r), s = settings();
-  MailApp.sendEmail({ to: s.owner_email, subject: 'הזמנת עריכה חדשה ' + o.id + ' – ' + o.name,
-    htmlBody: 'לקוח: ' + o.name + ' (' + o.email + ', ' + o.phone + ')<br>בקשה: ' + o.request + '<br>פורמטים: ' + o.formats + ' · ' + o.quality +
-      '<br>' + n + ' קבצים. העריכה מתחילה אוטומטית.' });
+  // no e-mail to the owner for new orders (owner asked); the 'customer says they paid' e-mails stay
   return { ok: true };
 }
 
@@ -187,10 +189,11 @@ function dispatchWorker() { // optional: start the GitHub worker right away inst
   var tok = prop('GH_TOKEN', ''), repo = prop('GH_REPO', 'naftalinahar-maker/naftalinahar-maker.github.io');
   if (!tok) return;
   try {
-    UrlFetchApp.fetch('https://api.github.com/repos/' + repo + '/dispatches', {
+    // workflow_dispatch needs only the "Actions: write" permission on a fine-grained token
+    UrlFetchApp.fetch('https://api.github.com/repos/' + repo + '/actions/workflows/video-worker.yml/dispatches', {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: { Authorization: 'Bearer ' + tok, Accept: 'application/vnd.github+json' },
-      payload: JSON.stringify({ event_type: 'video-job' })
+      payload: JSON.stringify({ ref: 'main' })
     });
   } catch (e) { }
 }
@@ -282,7 +285,7 @@ function maybeDeliver(r) {
   var links = outs.map(function (x) {
     return '<li><b>' + x.format + '</b>: <a href="' + driveUrl(x.videoId) + '">הורדת הסרט</a> · <a href="' + driveUrl(x.thumbId) + '">תמונה ממוזערת</a></li>';
   }).join('');
-  MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך מוכן להורדה – נחמן הפקות',
+  if (o.email) MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך מוכן להורדה – נחמן הפקות',
     htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px">שלום ' + o.name + ',<br>תודה על התשלום! הסרט המלא באיכות מלאה:<ul>' + links +
       '</ul>הקישורים פעילים 30 יום.<br><br>⭐ נהנית? נשמח מאוד להמלצה קצרה (לוקח 20 שניות):<br><a href="' + orderUrl(o) + '&review=1">כתיבת המלצה</a><br><br>נחמן הפקות</div>' });
 }
@@ -349,7 +352,7 @@ function worker(a, b) {
     });
     setF(r2, { status: 'ready', progress: 100, message: STATUS_HE.ready, outputs: JSON.stringify(b.outputs || []), summary: clean(b.summary, 1000) });
     var o = rowObj(r2), s = settings();
-    MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך ערוך! צפו בתצוגה מקדימה',
+    if (o.email) MailApp.sendEmail({ to: o.email, name: 'נחמן הפקות', subject: '🎬 הסרט שלך ערוך! צפו בתצוגה מקדימה',
       htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px">שלום ' + o.name + ',<br>העריכה הסתיימה. ' + clean(b.summary, 600) +
         '<br><br><a href="' + orderUrl(o) + '" style="font-size:18px">לצפייה בתצוגה המקדימה ולתשלום (' + s.price + ' ₪)</a><br><br>נחמן הפקות</div>' });
     maybeDeliver(r2);
@@ -387,4 +390,90 @@ function cleanup() { // free Drive space: trash order folders after 30 days
       sh.getRange(i + 1, idx('status') + 1).setValue('archived');
     }
   }
+}
+
+// ------------------------------------------------------------------ packages (10 / 20 videos with one code)
+var PKG_COLS = ['code', 'created', 'name', 'email', 'phone', 'size', 'price', 'used', 'paid', 'paidClaim', 'token', 'orders'];
+function pkgSheet() {
+  var ss = SpreadsheetApp.openById(prop('SHEET_ID')), sh = ss.getSheetByName('Packages');
+  if (!sh) {
+    sh = ss.insertSheet('Packages');
+    sh.getRange(1, 1, 1, PKG_COLS.length).setValues([PKG_COLS]).setFontWeight('bold');
+    sh.setFrozenRows(1); sh.setRightToLeft(true);
+  }
+  return sh;
+}
+function pkgPrices() {
+  var s = settings();
+  return { '10': Number(s.pkg10_price || 180), '20': Number(s.pkg20_price || 350) };
+}
+function pkgFind(code) {
+  code = String(code || '').trim().toUpperCase();
+  if (!code) return null;
+  var sh = pkgSheet(), v = sh.getDataRange().getValues();
+  for (var i = 1; i < v.length; i++) if (String(v[i][0]) === code) return { sh: sh, row: i + 1, v: v[i] };
+  return null;
+}
+function pkgSet(r, f) { Object.keys(f).forEach(function (k) { var c = PKG_COLS.indexOf(k); r.sh.getRange(r.row, c + 1).setValue(f[k]); r.v[c] = f[k]; }); }
+function pkgLeft(r) { return Number(r.v[5]) - Number(r.v[7] || 0); }
+
+function pkgBuy(b) {
+  var size = String(b.size) === '20' ? '20' : '10', price = pkgPrices()[size];
+  if (!/^\S+@\S+\.\S+$/.test(b.email || '')) throw new Error('כתובת מייל לא תקינה');
+  var abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', code = 'NP';
+  for (var i = 0; i < 6; i++) code += abc.charAt(Math.floor(Math.random() * abc.length));
+  var token = Utilities.getUuid().replace(/-/g, '');
+  pkgSheet().appendRow([code, new Date(), clean(b.name, 80), clean(b.email, 120), clean(b.phone, 30), Number(size), price, 0, false, '', token, '']);
+  var s = settings();
+  return { ok: true, ref: code.slice(-4), token: token, price: price, size: Number(size),
+    pay: { bit: s.bit_link, paybox: s.paybox_link, phone: s.phone_for_payment } };
+}
+
+function pkgClaim(b) { // customer says they paid; the owner gets a one-click link that activates the code
+  var sh = pkgSheet(), v = sh.getDataRange().getValues(), r = null;
+  for (var i = 1; i < v.length; i++) if (String(v[i][10]) === String(b.token || 'x')) r = { sh: sh, row: i + 1, v: v[i] };
+  if (!r) throw new Error('החבילה לא נמצאה');
+  if (!r.v[9]) {
+    pkgSet(r, { paidClaim: clean(b.method, 20) + ' ' + Utilities.formatDate(new Date(), 'Asia/Jerusalem', 'dd/MM HH:mm') });
+    var s = settings();
+    var link = ScriptApp.getService().getUrl() + '?action=owner_pkg&code=' + r.v[0] + '&k=' + prop('OWNER_KEY');
+    MailApp.sendEmail({ to: s.owner_email, subject: '💰 ' + r.v[2] + ' אומר ששילם ' + r.v[6] + ' ₪ על חבילת ' + r.v[5] + ' סרטונים',
+      htmlBody: 'חבילה ' + r.v[0] + ' – ' + r.v[2] + ' (' + r.v[4] + ').<br>בדוק בביט/פייבוקס שהכסף הגיע, ואז לחץ:<br><br>' +
+        '<a href="' + link + '" style="font-size:20px;background:#1f8a4c;color:#fff;padding:12px 22px;border-radius:10px;text-decoration:none">✅ התשלום הגיע – שלח לו את הקוד</a>' });
+  }
+  return { ok: true };
+}
+
+function ownerPkg(p) {
+  if (p.k !== prop('OWNER_KEY')) return HtmlService.createHtmlOutput('אין הרשאה');
+  var r = pkgFind(p.code);
+  if (!r) return HtmlService.createHtmlOutput('חבילה לא נמצאה');
+  if (!isTrue(r.v[8])) {
+    pkgSet(r, { paid: true });
+    var url = settings().site_url.replace(/\/?$/, '/') + 'order.html?pkg=' + r.v[0];
+    MailApp.sendEmail({ to: r.v[3], name: 'נחמן הפקות', subject: '🎁 קוד החבילה שלך – ' + r.v[5] + ' סרטונים – נחמן הפקות',
+      htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px">שלום ' + r.v[2] + ',<br>תודה! החבילה שלך פעילה.<br><br>' +
+        'הקוד שלך: <b style="font-size:24px;letter-spacing:2px">' + r.v[0] + '</b><br>הוא שווה ' + r.v[5] + ' סרטונים ערוכים.<br><br>' +
+        'בכל הזמנה מקלידים את הקוד בדף ההזמנה, ולא צריך לשלם שוב:<br><a href="' + url + '">' + url + '</a><br><br>נחמן הפקות</div>' });
+  }
+  return HtmlService.createHtmlOutput('<div dir="rtl" style="font:22px sans-serif;padding:30px">✅ החבילה הופעלה. הקוד ' + r.v[0] + ' נשלח ל' + r.v[2] + '.</div>');
+}
+
+function pkgCheck(b) {
+  var r = pkgFind(b.code);
+  if (!r) throw new Error('הקוד לא נמצא');
+  if (!isTrue(r.v[8])) throw new Error('הקוד עוד לא הופעל (מחכה לאישור התשלום)');
+  return { ok: true, left: pkgLeft(r), size: Number(r.v[5]) };
+}
+
+function usePkg(code, orderId) {
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var r = pkgFind(code);
+    if (!r) throw new Error('קוד החבילה לא נמצא');
+    if (!isTrue(r.v[8])) throw new Error('קוד החבילה עוד לא הופעל');
+    if (pkgLeft(r) <= 0) throw new Error('נגמרו הסרטונים בחבילה הזו');
+    pkgSet(r, { used: Number(r.v[7] || 0) + 1, orders: (r.v[11] ? r.v[11] + ',' : '') + orderId });
+    return r.v[0];
+  } finally { lock.releaseLock(); }
 }
