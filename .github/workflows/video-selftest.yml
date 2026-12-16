@@ -1,0 +1,36 @@
+# Self-test of the video engine on GitHub's machines (runs when the engine changes).
+name: video-selftest
+on:
+  push:
+    paths: ["video-service/**", ".github/workflows/video-selftest.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install -q -r video-service/requirements.txt
+          pip install -q --no-deps face-detection-tflite==0.6.0
+          echo "::notice::cpus=$(nproc) ffmpeg=$(ffmpeg -version | head -1 | cut -d' ' -f3) disk=$(df -h . | tail -1 | awk '{print $4}')"
+      - name: Engine test
+        run: |
+          mkdir -p /tmp/t && cd /tmp/t
+          ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:r=30:d=60 -f lavfi -i sine=f=300:d=60 -c:v libx264 -preset veryfast -c:a aac a.mp4
+          ffmpeg -v error -f lavfi -i "color=c=#2b3a2b:s=640x360:d=1" -frames:v 1 b.jpg
+          python -c "import sys;sys.path.insert(0,'$GITHUB_WORKSPACE/video-service');import reframe;print('blaze',bool(reframe._blaze()))" | tee r.txt
+          echo "::notice::$(tail -1 r.txt)"
+          cat > r.json <<'J'
+          {"name":"t","quality":"4k","formats":["reels"],"look":"vivid","clips":[{"file":"a.mp4","start":0,"end":55,"effects":["zoom_in"]},{"file":"b.jpg","duration":3}],
+           "title":{"text":"בדיקה ✓","end":3},"subtitles":[{"start":1,"end":4,"text":"שלום לכולם, זו בדיקה!"}],"outro":{"text":"נחמן הפקות","duration":3}}
+          J
+          s=$(date +%s); python $GITHUB_WORKSPACE/video-service/edit.py r.json --out out --preview; e=$(date +%s)
+          echo "::notice::4K reels of 61s rendered in $((e-s))s; $(ls -la out | tr '\n' ' ' | cut -c1-300)"
+          ffprobe -v error -show_entries stream=width,height -of csv=p=0 out/t-reels.mp4 | head -1 | xargs -I{} echo "::notice::size {}"
