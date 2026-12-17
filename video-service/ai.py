@@ -85,7 +85,7 @@ def transcribe(cl, path, dur, tmp, log):
 # ------------------------------------------------------------------ planning
 def _plan_schema(files, music):
     return {"type": "object", "properties": {
-        "summary_he": {"type": "string", "description": "2-3 short Hebrew sentences for the customer: what you did"},
+        "summary_he": {"type": "string", "description": "2-3 short sentences for the customer, in the language of the customer's request (Hebrew by default): what you did"},
         "title": {"type": ["object", "null"], "properties": {"text": {"type": "string"}, "seconds": {"type": "number"}},
                   "required": ["text", "seconds"]},
         "clips": {"type": "array", "items": {"type": "object", "properties": {
