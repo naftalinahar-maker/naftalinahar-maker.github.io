@@ -201,6 +201,9 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     W0, H0 = edit.SIZES[fmts[0]]
     pw, ph = (W0 * 2 // 3) // 16 * 16, (H0 * 2 // 3) // 16 * 16   # picture size: same shape as the video
     idea = read_idea(media_dir, order.get("request", ""))
+    # the customer picks the look on the site: "[pictures:photos]" (real photos) or "[pictures:cards]" (colour backgrounds)
+    cards = "[pictures:cards]" in idea
+    idea = re.sub(r"\[pictures:\w+\]", "", idea).strip()
     log("generate: writing the script")
     plan = write_script(idea, fmts[0], log)
     scenes = plan["scenes"][:14]
@@ -210,7 +213,7 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     for i, sc in enumerate(scenes):
         pic = f"gen_{i:02d}.jpg"
         log(f"generate: picture {i + 1}/{len(scenes)}")
-        if not make_picture(sc.get("image_en") or sc["narration_he"], plan.get("style_en", ""), pw, ph,
+        if cards or not make_picture(sc.get("image_en") or sc["narration_he"], plan.get("style_en", ""), pw, ph,
                             os.path.join(media_dir, pic), seed0 + i, log, sc.get("search_en", ""), used):
             title_card(sc.get("on_screen_he") or sc["narration_he"], pw, ph, os.path.join(media_dir, pic), i)
         mp3 = os.path.join(media_dir, f".voice_{i:02d}.mp3")
