@@ -1,0 +1,217 @@
+"""Video from an idea: the customer writes what the video should be about (no materials),
+and we make a narrated video: script -> one picture per scene -> Hebrew voice-over ->
+subtitles -> the normal edit.py render (moving pictures, transitions, colour, outro).
+
+    import generate
+    recipe = generate.make_recipe(order, media_dir, log=print)
+
+Every step has a free fallback, so a video always comes out:
+  script   Gemini (free tier)       -> else the idea split into sentences
+  pictures image.pollinations.ai    -> else a designed title card for the scene
+  voice    edge-tts (Hebrew voices) -> else no voice, subtitles only
+"""
+import json, os, random, re, subprocess, time, urllib.parse, urllib.request
+import edit
+
+BRIEF_PREFIX = "brief__"          # the site uploads the idea as brief__idea.txt
+VOICES = {"female": "he-IL-HilaNeural", "male": "he-IL-AvriNeural"}
+UA = {"User-Agent": "Mozilla/5.0 (video-worker)"}
+
+
+def is_generate_order(media_dir, request=""):
+    files = [f for f in os.listdir(media_dir) if os.path.isfile(os.path.join(media_dir, f)) and not f.startswith(".")]
+    mats = [f for f in files if not f.startswith(("logo__", "music__", BRIEF_PREFIX))]
+    return any(f.startswith(BRIEF_PREFIX) for f in files) and not mats
+
+
+def read_idea(media_dir, request):
+    parts = []
+    for f in sorted(os.listdir(media_dir)):
+        if f.startswith(BRIEF_PREFIX):
+            try: parts.append(open(os.path.join(media_dir, f), encoding="utf-8", errors="ignore").read().strip())
+            except OSError: pass
+    req = (request or "").strip()
+    if req and all(req not in p for p in parts): parts.append(req)
+    return "\n".join(p for p in parts if p)[:4000]
+
+
+# ------------------------------------------------------------------ script
+SCRIPT_SCHEMA = {"type": "object", "properties": {
+    "summary_he": {"type": "string", "description": "1-2 short Hebrew sentences for the customer: what the video is"},
+    "title_he": {"type": "string", "description": "opening title, max 5 words"},
+    "voice": {"type": "string", "enum": ["female", "male", "none"]},
+    "look": {"type": "string", "enum": sorted(edit.LOOKS) + ["none"]},
+    "style_en": {"type": "string", "description": "one visual style for ALL pictures, in English, e.g. 'warm cinematic photo, soft light'"},
+    "scenes": {"type": "array", "minItems": 3, "maxItems": 14, "items": {"type": "object", "properties": {
+        "narration_he": {"type": "string", "description": "what the narrator says in this scene, 1-2 short spoken Hebrew sentences"},
+        "image_en": {"type": "string", "description": "detailed English description of the picture for this scene; no text or letters in the picture"},
+        "on_screen_he": {"type": "string", "description": "optional big on-screen words (max 4), or empty"},
+        "effect": {"type": "string", "enum": ["none", "zoom_in", "zoom_out", "flash", "vignette", "glow"]}},
+        "required": ["narration_he", "image_en", "on_screen_he", "effect"]}},
+    "outro_he": {"type": "string", "description": "short closing line or call to action, or empty"},
+    "thumbnail_he": {"type": "string", "description": "2-4 punchy words for the thumbnail"}},
+    "required": ["summary_he", "title_he", "voice", "look", "style_en", "scenes", "outro_he", "thumbnail_he"]}
+
+WRITER_GUIDE = """You are the script writer and director of "Nachman Productions" (נחמן הפקות).
+Turn the customer's idea into a short, moving, professional video told in scenes.
+- Do exactly what the customer asked (length, tone, audience, language). Default: Hebrew, 30-60 seconds,
+  5-8 scenes, a strong hook in the first scene and a warm ending.
+- Narration: natural spoken Hebrew, short sentences, correct spelling. Respect Jewish/Israeli sensibilities.
+- Pictures: each image_en is a rich, concrete description (subject, place, light, mood, camera angle) in ONE
+  consistent style for the whole video (style_en). Never ask for text, letters or logos inside pictures.
+  Modest dress for people. Avoid real famous people and brands.
+- voice: female or male narrator that fits the topic; "none" only if the customer asked for no voice.
+"""
+
+
+def write_script(idea, fmt, log):
+    try:
+        import ai
+        cl = ai._client()
+        req = f"{WRITER_GUIDE}\nOutput format: {fmt}\nCUSTOMER IDEA (verbatim):\n{idea or '(none)'}"
+        plan = ai._gen(cl, [req], SCRIPT_SCHEMA, log)
+        if plan.get("scenes"): return plan
+    except Exception as e:
+        log(f"script: Gemini unavailable ({str(e)[:120]}), using the idea as it is")
+    sents = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", idea or "") if s.strip()] or ["נחמן הפקות"]
+    while len(sents) < 3 and len(sents[-1].split()) > 6:
+        w = sents.pop().split(); sents += [" ".join(w[:len(w) // 2]), " ".join(w[len(w) // 2:])]
+    return {"summary_he": "סרטון קצר לפי הרעיון שכתבת.", "title_he": "", "voice": "female", "look": "natural",
+            "style_en": "beautiful cinematic photo, soft natural light",
+            "scenes": [{"narration_he": s, "image_en": s, "on_screen_he": "", "effect": "none"} for s in sents[:14]],
+            "outro_he": "", "thumbnail_he": sents[0][:30]}
+
+
+# ------------------------------------------------------------------ pictures
+def _fetch(url, dest, timeout=120):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    if len(data) < 5000 or not data[:4] in (b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\xff\xd8\xff\xdb") and not data.startswith(b"\x89PNG"):
+        raise RuntimeError("not an image")
+    open(dest, "wb").write(data)
+
+
+def make_picture(prompt, style, W, H, dest, seed, log):
+    full = f"{prompt}. {style}. high detail, professional photography, no text, no letters, no watermark"
+    url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(full[:900]) +
+           f"?width={W}&height={H}&seed={seed}&nologo=true&model=flux")
+    for attempt in range(4):
+        try:
+            _fetch(url, dest); return True
+        except Exception as e:
+            log(f"picture attempt {attempt + 1}: {str(e)[:100]}")
+            time.sleep(15 + 20 * attempt)
+    return False
+
+
+def title_card(text, W, H, dest, idx):
+    """Fallback picture: a soft coloured background (the scene's words appear as subtitles)."""
+    from PIL import Image, ImageDraw, ImageFilter
+    pal = [((255, 140, 40), (30, 90, 200)), ((40, 170, 120), (20, 40, 90)), ((250, 200, 60), (200, 70, 40)),
+           ((60, 140, 255), (20, 160, 140))][idx % 4]
+    im = Image.new("RGB", (W, H))
+    d = ImageDraw.Draw(im)
+    for y in range(H):
+        f = y / max(1, H - 1)
+        d.line([(0, y), (W, y)], fill=tuple(int(pal[0][k] * (1 - f) + pal[1][k] * f) for k in range(3)))
+    for k in range(5):  # soft light spots
+        rr = random.Random(idx * 10 + k)
+        x, y, sz = rr.randint(0, W), rr.randint(0, H), rr.randint(W // 14, W // 7)
+        d.ellipse([x - sz, y - sz, x + sz, y + sz], fill=(255, 255, 255))
+    im = Image.blend(Image.new("RGB", (W, H), pal[1]), im, 0.9).filter(ImageFilter.GaussianBlur(W // 25))
+    im = Image.blend(im, Image.new("RGB", (W, H), (0, 0, 0)), 0.15)  # the scene's words come as big subtitles
+    im.save(dest, quality=92)
+
+
+# ------------------------------------------------------------------ voice
+def speak(text, voice, dest, log):
+    if not text.strip() or voice == "none": return False
+    try:
+        import asyncio, edge_tts
+        async def go():
+            await edge_tts.Communicate(text, VOICES.get(voice, VOICES["female"]), rate="-4%").save(dest)
+        for attempt in range(3):
+            try:
+                asyncio.run(go())
+                if os.path.getsize(dest) > 2000: return True
+            except Exception as e:
+                log(f"voice attempt {attempt + 1}: {str(e)[:100]}"); time.sleep(5 * (attempt + 1))
+    except ImportError:
+        log("voice: edge-tts not installed")
+    return False
+
+
+def _sh(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode: raise RuntimeError(p.stderr[-800:])
+    return p.stdout
+
+
+# ------------------------------------------------------------------ recipe
+def make_recipe(order, media_dir, log=print, tmp=None):
+    import ai
+    fmts = order.get("formats") or ["reels"]
+    W0, H0 = edit.SIZES[fmts[0]]
+    pw, ph = (W0 * 2 // 3) // 16 * 16, (H0 * 2 // 3) // 16 * 16   # picture size: same shape as the video
+    idea = read_idea(media_dir, order.get("request", ""))
+    log("generate: writing the script")
+    plan = write_script(idea, fmts[0], log)
+    scenes = plan["scenes"][:14]
+    logo = next((f for f in os.listdir(media_dir) if f.startswith("logo__")), None)
+    voice = plan.get("voice", "female")
+    clips, alens, seed0 = [], [], random.randint(1, 10 ** 6)
+    for i, sc in enumerate(scenes):
+        pic = f"gen_{i:02d}.jpg"
+        log(f"generate: picture {i + 1}/{len(scenes)}")
+        if not make_picture(sc.get("image_en") or sc["narration_he"], plan.get("style_en", ""), pw, ph,
+                            os.path.join(media_dir, pic), seed0 + i, log):
+            title_card(sc.get("on_screen_he") or sc["narration_he"], pw, ph, os.path.join(media_dir, pic), i)
+        mp3 = os.path.join(media_dir, f".voice_{i:02d}.mp3")
+        alen = edit.probe(mp3)[0] if speak(sc["narration_he"], voice, mp3, log) else 0.0
+        alens.append(alen)
+        words = len(sc["narration_he"].split())
+        dur = max(2.8, (alen or words * 0.42) + 0.9)
+        eff = ["ken_burns"] + ([sc["effect"]] if sc.get("effect") in ("flash", "vignette", "glow") else [])
+        clips.append({"file": pic, "duration": round(dur, 2), "effects": eff,
+                      "transition": ["fade", "smoothleft", "circleopen", "slideup", "fadewhite", "smoothright"][i % 6]})
+    r = {"name": order.get("name", "video"), "quality": order.get("quality", "hd"), "formats": fmts,
+         "fit": "blur", "transition": "auto", "clips": clips,
+         "look": None if plan.get("look") in (None, "none") else plan["look"],
+         "subtitle_style": "words" if H0 > W0 else "box", "progress_bar": False, "enhance_audio": False}
+    durs = [c["duration"] for c in clips]
+    starts = ai.timeline_starts(r, durs)
+    total = starts[-1] + durs[-1]
+    # voice-over: every scene's sentence starts 0.35 s into its scene
+    if any(alens):
+        ins, mix = [], []
+        for i, al in enumerate(alens):
+            if not al: continue
+            ins += ["-i", os.path.join(media_dir, f".voice_{i:02d}.mp3")]
+            ms = int((starts[i] + 0.35) * 1000)
+            mix.append(f"[{len(mix)}:a]aresample=48000,aformat=channel_layouts=stereo,adelay={ms}|{ms}[v{len(mix)}]")
+        fc = ";".join(mix) + ";" + "".join(f"[v{k}]" for k in range(len(mix))) + \
+             f"amix=inputs={len(mix)}:normalize=0,apad,atrim=0:{total + 4:.3f}[o]"
+        _sh(["ffmpeg", "-y", *ins, "-filter_complex", fc, "-map", "[o]", "-c:a", "pcm_s16le",
+             os.path.join(media_dir, "voiceover.wav")])
+        r["music"] = {"file": "voiceover.wav", "volume": 1.0, "duck": False, "fade_out": 0.8}
+    subs = []
+    for i, sc in enumerate(scenes):
+        s = starts[i] + 0.35
+        e = s + (alens[i] or durs[i] - 0.8)
+        subs.append({"start": round(s, 2), "end": round(min(e, starts[i] + durs[i]), 2), "text": sc["narration_he"].strip()})
+    r["subtitles"] = subs
+    r["texts"] = []
+    for i, sc in enumerate(scenes):
+        if sc.get("on_screen_he"):
+            r["texts"].append({"text": sc["on_screen_he"], "start": round(starts[i] + 0.2, 2),
+                               "end": round(starts[i] + min(durs[i], 2.6), 2), "position": "top", "anim": "pop"})
+    if plan.get("title_he"):
+        r["title"] = {"text": plan["title_he"], "start": 0.2, "end": min(3.2, durs[0])}
+    if plan.get("outro_he"):
+        r["outro"] = {"text": plan["outro_he"], "subtext": "", "duration": 3}
+    if logo: r["logo"] = {"file": logo}
+    r["thumbnail"] = {"time": round(min(total - 0.2, starts[min(1, len(starts) - 1)] + 1.0), 2),
+                      "text": plan.get("thumbnail_he", ""), "subtext": ""}
+    r["summary_he"] = plan.get("summary_he", "")
+    return r

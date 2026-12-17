@@ -3,3 +3,4 @@ opencv-python-headless>=4.9,<5
 ai-edge-litert>=1.2
 numpy
 pillow
+edge-tts>=7.0

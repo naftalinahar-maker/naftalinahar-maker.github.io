@@ -178,7 +178,8 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     logo = next((f for f in files if f.startswith("logo__")), None)
     music = [f for f in files if f.startswith("music__") or os.path.splitext(f)[1].lower() in AUDIO_EXT]
     music += [os.path.join("_library", m) for m in order.get("music_library", [])]
-    mats = [f for f in files if f not in music and f != logo]
+    mats = [f for f in files if f not in music and f != logo and not f.startswith("brief__")
+            and not f.lower().endswith((".txt", ".pdf", ".doc", ".docx"))]
     info, transcripts, total = [], {}, 0.0
     for f in mats:
         p = os.path.join(media_dir, f)
