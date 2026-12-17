@@ -22,6 +22,8 @@ jobs:
           pip install -q -r video-service/requirements.txt
       - name: Make a sample video from an idea
         working-directory: video-service
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           mkdir -p /tmp/g/media
           printf 'סרטון קצר לחנוכה. משפחה מדליקה נרות בחלון. ילדים אוכלים סופגניות וצוחקים. אור קטן מגרש הרבה חושך.' > /tmp/g/media/brief__idea.txt

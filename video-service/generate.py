@@ -45,9 +45,10 @@ SCRIPT_SCHEMA = {"type": "object", "properties": {
     "scenes": {"type": "array", "minItems": 3, "maxItems": 14, "items": {"type": "object", "properties": {
         "narration_he": {"type": "string", "description": "what the narrator says in this scene, 1-2 short spoken Hebrew sentences"},
         "image_en": {"type": "string", "description": "detailed English description of the picture for this scene; no text or letters in the picture"},
+        "search_en": {"type": "string", "description": "2-4 English keywords to find a real stock photo for this scene, e.g. 'hanukkah candles window'"},
         "on_screen_he": {"type": "string", "description": "optional big on-screen words (max 4), or empty"},
         "effect": {"type": "string", "enum": ["none", "zoom_in", "zoom_out", "flash", "vignette", "glow"]}},
-        "required": ["narration_he", "image_en", "on_screen_he", "effect"]}},
+        "required": ["narration_he", "image_en", "search_en", "on_screen_he", "effect"]}},
     "outro_he": {"type": "string", "description": "short closing line or call to action, or empty"},
     "thumbnail_he": {"type": "string", "description": "2-4 punchy words for the thumbnail"}},
     "required": ["summary_he", "title_he", "voice", "look", "style_en", "scenes", "outro_he", "thumbnail_he"]}
@@ -78,31 +79,76 @@ def write_script(idea, fmt, log):
         w = sents.pop().split(); sents += [" ".join(w[:len(w) // 2]), " ".join(w[len(w) // 2:])]
     return {"summary_he": "סרטון קצר לפי הרעיון שכתבת.", "title_he": "", "voice": "female", "look": "natural",
             "style_en": "beautiful cinematic photo, soft natural light",
-            "scenes": [{"narration_he": s, "image_en": s, "on_screen_he": "", "effect": "none"} for s in sents[:14]],
+            "scenes": [{"narration_he": s, "image_en": s, "search_en": "", "on_screen_he": "", "effect": "none"} for s in sents[:14]],
             "outro_he": "", "thumbnail_he": sents[0][:30]}
 
 
 # ------------------------------------------------------------------ pictures
 def _fetch(url, dest, timeout=120):
+    import io
+    from PIL import Image
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
-    if len(data) < 5000 or not data[:4] in (b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\xff\xd8\xff\xdb") and not data.startswith(b"\x89PNG"):
-        raise RuntimeError("not an image")
-    open(dest, "wb").write(data)
+    if len(data) < 5000: raise RuntimeError("not an image")
+    Image.open(io.BytesIO(data)).convert("RGB").save(dest, quality=93)   # any format -> jpg
 
 
-def make_picture(prompt, style, W, H, dest, seed, log):
+def _gemini_picture(prompt, W, H, dest, log):
+    """Free-tier Gemini image model, when the key and quota allow it."""
+    try:
+        import ai
+        from google.genai import types
+        cl = ai._client()
+        ratio = "9:16" if H > W * 1.3 else "16:9" if W > H * 1.3 else "1:1"
+        for model in ("gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"):
+            try:
+                resp = cl.models.generate_content(model=model, contents=[prompt], config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"], image_config=types.ImageConfig(aspect_ratio=ratio)))
+                for part in resp.candidates[0].content.parts:
+                    if getattr(part, "inline_data", None) and part.inline_data.data:
+                        import io
+                        from PIL import Image
+                        Image.open(io.BytesIO(part.inline_data.data)).convert("RGB").save(dest, quality=93); return True
+            except Exception as e:
+                log(f"picture ({model}): {str(e)[:100]}")
+    except Exception as e:
+        log(f"picture (gemini): {str(e)[:100]}")
+    return False
+
+
+def _stock_picture(query, W, H, dest, used, log):
+    """A real, freely licensed photo from Openverse (no key needed)."""
+    if not query.strip(): return False
+    try:
+        url = ("https://api.openverse.org/v1/images/?page_size=20&mature=false&license_type=all&q=" +
+               urllib.parse.quote(query) + ("&aspect_ratio=tall" if H > W * 1.3 else "&aspect_ratio=wide" if W > H * 1.3 else ""))
+        req = urllib.request.Request(url, headers=UA)
+        res = json.load(urllib.request.urlopen(req, timeout=40)).get("results", [])
+        res = [x for x in res if x.get("url") and x["url"] not in used and (x.get("width") or 0) >= 640]
+        for x in res[:5]:
+            try:
+                _fetch(x["url"], dest, timeout=60); used.add(x["url"]); return True
+            except Exception as e:
+                log(f"stock photo: {str(e)[:80]}")
+    except Exception as e:
+        log(f"stock search: {str(e)[:100]}")
+    return False
+
+
+def make_picture(prompt, style, W, H, dest, seed, log, query="", used=None):
     full = f"{prompt}. {style}. high detail, professional photography, no text, no letters, no watermark"
+    if _gemini_picture(full, W, H, dest, log): return True
     url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(full[:900]) +
            f"?width={W}&height={H}&seed={seed}&nologo=true&model=flux")
-    for attempt in range(4):
+    for attempt in range(2):
         try:
             _fetch(url, dest); return True
         except Exception as e:
             log(f"picture attempt {attempt + 1}: {str(e)[:100]}")
-            time.sleep(15 + 20 * attempt)
-    return False
+            if "402" in str(e) or "401" in str(e): break
+            time.sleep(10)
+    return _stock_picture(query, W, H, dest, used if used is not None else set(), log)
 
 
 def title_card(text, W, H, dest, idx):
@@ -160,12 +206,12 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     scenes = plan["scenes"][:14]
     logo = next((f for f in os.listdir(media_dir) if f.startswith("logo__")), None)
     voice = plan.get("voice", "female")
-    clips, alens, seed0 = [], [], random.randint(1, 10 ** 6)
+    clips, alens, seed0, used = [], [], random.randint(1, 10 ** 6), set()
     for i, sc in enumerate(scenes):
         pic = f"gen_{i:02d}.jpg"
         log(f"generate: picture {i + 1}/{len(scenes)}")
         if not make_picture(sc.get("image_en") or sc["narration_he"], plan.get("style_en", ""), pw, ph,
-                            os.path.join(media_dir, pic), seed0 + i, log):
+                            os.path.join(media_dir, pic), seed0 + i, log, sc.get("search_en", ""), used):
             title_card(sc.get("on_screen_he") or sc["narration_he"], pw, ph, os.path.join(media_dir, pic), i)
         mp3 = os.path.join(media_dir, f".voice_{i:02d}.mp3")
         alen = edit.probe(mp3)[0] if speak(sc["narration_he"], voice, mp3, log) else 0.0
