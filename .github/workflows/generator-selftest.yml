@@ -22,6 +22,8 @@ jobs:
           pip install -q -r video-service/requirements.txt
       - name: Make a sample video from an idea
         working-directory: video-service
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           mkdir -p /tmp/g/media
           printf 'סרטון קצר לחנוכה. משפחה מדליקה נרות בחלון. ילדים אוכלים סופגניות וצוחקים. אור קטן מגרש הרבה חושך.' > /tmp/g/media/brief__idea.txt
@@ -34,9 +36,11 @@ jobs:
           print("VOICE:", "yes" if r.get("music") else "no")
           made = edit.render(r, m, "/tmp/g/out", make_preview=True, log=print)
           print("RESULT:", json.dumps(made))
+          used = set()
+          print("STOCK:", generate._stock_picture("hanukkah candles", 720, 1280, "/tmp/g/out/stock.jpg", used, print), used)
           PY
       - uses: actions/upload-artifact@v4
         with:
           name: selftest-video
-          path: /tmp/g/out/*.mp4
+          path: /tmp/g/out/*
           retention-days: 3
