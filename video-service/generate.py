@@ -1,5 +1,5 @@
 """Video from an idea: the customer writes what the video should be about (no materials),
-and we make a narrated video: script -> one picture per scene -> Hebrew voice-over ->
+and we make a narrated video: script -> one picture per scene -> voice-over in the idea's language ->
 subtitles -> the normal edit.py render (moving pictures, transitions, colour, outro).
 
     import generate
@@ -8,13 +8,23 @@ subtitles -> the normal edit.py render (moving pictures, transitions, colour, ou
 Every step has a free fallback, so a video always comes out:
   script   Gemini (free tier)       -> else the idea split into sentences
   pictures image.pollinations.ai    -> else a designed title card for the scene
-  voice    edge-tts (Hebrew voices) -> else no voice, subtitles only
+  voice    edge-tts (Hebrew, English, French, Spanish, German, Italian, Portuguese) -> else subtitles only
 """
 import json, os, random, re, subprocess, time, urllib.parse, urllib.request
 import edit
 
 BRIEF_PREFIX = "brief__"          # the site uploads the idea as brief__idea.txt
-VOICES = {"female": "he-IL-HilaNeural", "male": "he-IL-AvriNeural"}
+# Narrator voices per language: the languages the site is offered in (and the subtitle fonts can write).
+VOICES_BY_LANG = {
+    "he": {"female": "he-IL-HilaNeural", "male": "he-IL-AvriNeural"},
+    "en": {"female": "en-US-JennyNeural", "male": "en-US-GuyNeural"},
+    "fr": {"female": "fr-FR-DeniseNeural", "male": "fr-FR-HenriNeural"},
+    "es": {"female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural"},
+    "de": {"female": "de-DE-KatjaNeural", "male": "de-DE-ConradNeural"},
+    "it": {"female": "it-IT-ElsaNeural", "male": "it-IT-DiegoNeural"},
+    "pt": {"female": "pt-BR-FranciscaNeural", "male": "pt-BR-AntonioNeural"},
+}
+VOICES = VOICES_BY_LANG["he"]
 UA = {"User-Agent": "Mozilla/5.0 (video-worker)"}
 
 
@@ -35,15 +45,23 @@ def read_idea(media_dir, request):
     return "\n".join(p for p in parts if p)[:4000]
 
 
+def guess_lang(lang, idea):
+    """The script writer names the language; without Gemini, Hebrew letters -> he, else Latin -> en."""
+    if lang in VOICES_BY_LANG or lang == "other": return lang
+    return "he" if re.search(r"[\u0590-\u05FF]", idea or "") else ("en" if re.search(r"[A-Za-z]", idea or "") else "he")
+
+
 # ------------------------------------------------------------------ script
 SCRIPT_SCHEMA = {"type": "object", "properties": {
-    "summary_he": {"type": "string", "description": "1-2 short Hebrew sentences for the customer: what the video is"},
+    "language": {"type": "string", "enum": sorted(VOICES_BY_LANG) + ["other"],
+                 "description": "language of the narration and all texts: the language the idea is written in, unless the customer asked for another"},
+    "summary_he": {"type": "string", "description": "1-2 short sentences for the customer, in the customer's language: what the video is"},
     "title_he": {"type": "string", "description": "opening title, max 5 words"},
     "voice": {"type": "string", "enum": ["female", "male", "none"]},
     "look": {"type": "string", "enum": sorted(edit.LOOKS) + ["none"]},
     "style_en": {"type": "string", "description": "one visual style for ALL pictures, in English, e.g. 'warm cinematic photo, soft light'"},
     "scenes": {"type": "array", "minItems": 3, "maxItems": 14, "items": {"type": "object", "properties": {
-        "narration_he": {"type": "string", "description": "what the narrator says in this scene, 1-2 short spoken Hebrew sentences"},
+        "narration_he": {"type": "string", "description": "what the narrator says in this scene, 1-2 short spoken sentences in the video's language"},
         "image_en": {"type": "string", "description": "detailed English description of the picture for this scene; no text or letters in the picture"},
         "search_en": {"type": "string", "description": "2-4 English keywords to find a real stock photo for this scene, e.g. 'hanukkah candles window'"},
         "on_screen_he": {"type": "string", "description": "optional big on-screen words (max 4), or empty"},
@@ -51,13 +69,15 @@ SCRIPT_SCHEMA = {"type": "object", "properties": {
         "required": ["narration_he", "image_en", "search_en", "on_screen_he", "effect"]}},
     "outro_he": {"type": "string", "description": "short closing line or call to action, or empty"},
     "thumbnail_he": {"type": "string", "description": "2-4 punchy words for the thumbnail"}},
-    "required": ["summary_he", "title_he", "voice", "look", "style_en", "scenes", "outro_he", "thumbnail_he"]}
+    "required": ["language", "summary_he", "title_he", "voice", "look", "style_en", "scenes", "outro_he", "thumbnail_he"]}
 
 WRITER_GUIDE = """You are the script writer and director of "Nachman Productions" (נחמן הפקות).
 Turn the customer's idea into a short, moving, professional video told in scenes.
-- Do exactly what the customer asked (length, tone, audience, language). Default: Hebrew, 30-60 seconds,
+- Do exactly what the customer asked (length, tone, audience, language). Language: the language the idea is
+  written in (Hebrew, English, French, ...), unless the customer asks for another. Default: 30-60 seconds,
   5-8 scenes, a strong hook in the first scene and a warm ending.
-- Narration: natural spoken Hebrew, short sentences, correct spelling. Respect Jewish/Israeli sensibilities.
+- Narration: natural spoken language, short sentences, correct spelling. Respect Jewish/Israeli sensibilities.
+- All the *_he fields (title, on-screen words, outro, thumbnail, summary) are in the video's language too.
 - Pictures: each image_en is a rich, concrete description (subject, place, light, mood, camera angle) in ONE
   consistent style for the whole video (style_en). Never ask for text, letters or logos inside pictures.
   Modest dress for people. Avoid real famous people and brands.
@@ -171,12 +191,15 @@ def title_card(text, W, H, dest, idx):
 
 
 # ------------------------------------------------------------------ voice
-def speak(text, voice, dest, log):
+def speak(text, voice, dest, log, lang="he"):
     if not text.strip() or voice == "none": return False
+    voices = VOICES_BY_LANG.get(lang)
+    if not voices:
+        log(f"voice: no narrator for language {lang!r}, subtitles only"); return False
     try:
         import asyncio, edge_tts
         async def go():
-            await edge_tts.Communicate(text, VOICES.get(voice, VOICES["female"]), rate="-4%").save(dest)
+            await edge_tts.Communicate(text, voices.get(voice, voices["female"]), rate="-4%").save(dest)
         for attempt in range(3):
             try:
                 asyncio.run(go())
@@ -209,6 +232,8 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     scenes = plan["scenes"][:14]
     logo = next((f for f in os.listdir(media_dir) if f.startswith("logo__")), None)
     voice = plan.get("voice", "female")
+    lang = guess_lang(plan.get("language"), idea)
+    log(f"generate: language {lang}")
     clips, alens, seed0, used = [], [], random.randint(1, 10 ** 6), set()
     for i, sc in enumerate(scenes):
         pic = f"gen_{i:02d}.jpg"
@@ -217,7 +242,7 @@ def make_recipe(order, media_dir, log=print, tmp=None):
                             os.path.join(media_dir, pic), seed0 + i, log, sc.get("search_en", ""), used):
             title_card(sc.get("on_screen_he") or sc["narration_he"], pw, ph, os.path.join(media_dir, pic), i)
         mp3 = os.path.join(media_dir, f".voice_{i:02d}.mp3")
-        alen = edit.probe(mp3)[0] if speak(sc["narration_he"], voice, mp3, log) else 0.0
+        alen = edit.probe(mp3)[0] if speak(sc["narration_he"], voice, mp3, log, lang) else 0.0
         alens.append(alen)
         words = len(sc["narration_he"].split())
         dur = max(2.8, (alen or words * 0.42) + 0.9)
