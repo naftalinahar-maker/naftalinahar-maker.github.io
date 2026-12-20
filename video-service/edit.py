@@ -35,6 +35,7 @@ All file paths in the recipe are relative to the recipe's folder. Only "clips" i
 }
 """
 import json, os, re, subprocess, sys, shutil, tempfile, argparse, itertools
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -400,6 +401,7 @@ def build_ass(r, base, W, H, total, path):
         f"{outl*u:.0f},{shad*u:.0f},{align},70,70,{mv},-1")
     styles = {
         "Title": S(100, "&H00FFFFFF", "&H64000000", 1, 6, 3, 5, 0),
+        "Hook": S(86, "&H00FFFFFF", "&H00000000", 3, 22, 0, 5, 0, "&H00249A1E"),
         "Text": S(72, "&H00FFFFFF", "&H64000000", 1, 5, 2, 5, 0),
         "SubBox": S(58, "&H00FFFFFF", "&H50000000", 3, 14, 0, 2, sub_y),
         "SubOutline": S(62, "&H00FFFFFF", "&H80000000", 1, 5, 2, 2, sub_y),
@@ -416,7 +418,7 @@ def build_ass(r, base, W, H, total, path):
             "MarginL, MarginR, MarginV, Encoding\n" + "".join(f"Style: {k},{v}\n" for k, v in styles.items()) +
             "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     ev = []
-    posmap = {"top": int(H * 0.14), "center": H // 2, "bottom": int(H * 0.8)}
+    posmap = {"top": int(H * 0.14), "center": H // 2, "bottom": int(H * 0.8), "hook": int(H * 0.6)}
 
     def text_event(t, style, layer, default_pos):
         s = t2s(t.get("start", 0)); e = t2s(t.get("end", s + 3))
@@ -430,7 +432,10 @@ def build_ass(r, base, W, H, total, path):
         ev.append(f"Dialogue: {layer},{ass_time(s)},{ass_time(e)},{style},,0,0,0,,{{\\an5{place}{size}{a}{col}}}{esc(t['text'])}")
 
     if r.get("title"):
-        text_event({"position": "center", "end": 3.5, **r["title"]}, "Title", 3, "center")
+        if vert:   # social video: the opening hook in a green box, below the face and above the subtitles
+            text_event({"end": 3.5, "anim": "bounce", **r["title"], "position": "hook"}, "Hook", 3, "hook")
+        else:
+            text_event({"position": "center", "end": 3.5, **r["title"]}, "Title", 3, "center")
     for t in r.get("texts", []):
         text_event(t, "Text", 2, "top")
     for lt in r.get("lower_thirds", []):
@@ -464,6 +469,57 @@ def build_ass(r, base, W, H, total, path):
 
 
 # ---------------------------------------------------------------- final pass (join + grade + text + logo + music)
+def subtitle_items(r, base):
+    subs = r.get("subtitles")
+    if isinstance(subs, str): subs = parse_srt(os.path.join(base, subs))
+    return subs or []
+
+
+def key_moments(r, base):
+    """(start, end) of every key word that pops on screen (the green ones)."""
+    if r.get("subtitle_style", "words") != "words": return []
+    out = []
+    for sb in subtitle_items(r, base):
+        for s, e, _, key in word_chunks(sb):
+            if key: out.append((s, e))
+    return out
+
+
+def _sfx_whoosh(sr, d=0.55):
+    n = int(sr * d); t = np.arange(n) / sr
+    x = np.random.default_rng(7).standard_normal(n)
+    # noise swept through a moving band-pass: a soft "whoosh"
+    out, lp, bp = np.zeros(n), 0.0, 0.0
+    for i in range(n):
+        f = 400 + 3200 * np.sin(np.pi * t[i] / d) ** 2
+        a = 2 * np.pi * f / sr
+        lp += a * (x[i] - lp); bp += a * (lp - bp)
+        out[i] = lp - bp
+    env = np.sin(np.pi * t / d) ** 2
+    return out * env / (np.abs(out).max() + 1e-9)
+
+
+def _sfx_pop(sr, d=0.11):
+    t = np.arange(int(sr * d)) / sr
+    f = 1400 * np.exp(-t * 25) + 380
+    return np.sin(2 * np.pi * np.cumsum(f) / sr) * np.exp(-t * 38)
+
+
+def sfx_track(events, total, path, sr=48000):
+    """One audio file with all the small sound effects (whoosh on transitions, pop on key words)."""
+    import wave
+    buf = np.zeros(int(sr * (total + 1)))
+    snd = {"whoosh": (_sfx_whoosh(sr), 0.30), "pop": (_sfx_pop(sr), 0.16)}
+    for kind, at in events:
+        x, vol = snd[kind]
+        i = int(max(0, at - (len(x) / sr / 2 if kind == "whoosh" else 0)) * sr)
+        j = min(len(buf), i + len(x)); buf[i:j] += x[: j - i] * vol
+    pcm = (np.clip(buf, -1, 1) * 32767).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.repeat(pcm, 2).tobytes())
+
+
 def finish(clips, r, base, W, H, tmp, out, enc):
     inputs = []
     trans = pick_transitions(r, len(clips))
@@ -475,6 +531,13 @@ def finish(clips, r, base, W, H, tmp, out, enc):
     look = r.get("look")
     if look in LOOKS:
         fc.append(f"{v}{LOOKS[look]}[vg]"); v = "[vg]"
+    keys = key_moments(r, base)
+    if keys and r.get("key_zoom", True):   # a quick punch-in on every key word, in sync with the green word
+        en = "+".join(f"between(t,{a:.2f},{b + 0.25:.2f})" for a, b in keys)
+        zw, zh = int(W * 1.08) // 2 * 2, int(H * 1.08) // 2 * 2
+        fc.append(f"{v}split[kz0][kz1]")
+        fc.append(f"[kz1]scale={zw}:{zh},crop={W}:{H}:{(zw - W) // 2}:{int((zh - H) * 0.35)}[kz2]")
+        fc.append(f"[kz0][kz2]overlay=0:0:enable='{en}'[vk]"); v = "[vk]"
     ass = os.path.join(tmp, "t.ass")
     if build_ass(r, base, W, H, total, ass):
         fc.append(f"{v}subtitles='{ffpath(ass)}':fontsdir='{ffpath(FONTS)}'[vs]"); v = "[vs]"
@@ -509,6 +572,16 @@ def finish(clips, r, base, W, H, tmp, out, enc):
         else:
             fc.append(f"{a}[mu]amix=inputs=2:duration=first:normalize=0[am]")
         a = "[am]"; idx += 1
+    if r.get("sfx", True):   # light sound design, like a professional edit
+        ev = [("whoosh", starts[i] + min(float(r.get("transition_duration", 0.6)), 0.6) / 2)
+              for i in range(1, len(starts)) if trans[i - 1] not in CUTS]
+        ev += [("pop", a0) for a0, _ in keys]
+        if r.get("title"): ev.append(("whoosh", t2s(r["title"].get("start", 0)) or 0.15))
+        if ev:
+            sfx = os.path.join(tmp, "sfx.wav"); sfx_track(ev, total, sfx)
+            inputs += ["-i", sfx]
+            fc.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo[sx]")
+            fc.append(f"{a}[sx]amix=inputs=2:duration=first:normalize=0[asx]"); a = "[asx]"; idx += 1
     if fo: fc.append(f"{a}afade=t=out:st={max(0, total - fo):.3f}:d={fo}[af]"); a = "[af]"
     fc.append(f"{a}loudnorm=I=-15:TP=-1.5:LRA=11,aresample=48000[ao]"); a = "[ao]"
     if v.startswith("[") and v[1:-1].count(":"):  # raw input label -> pass through a named filter

@@ -159,9 +159,14 @@ Rules:
   subtitles keep texts few (0-3) and at the top, so the screen doesn't get crowded. "at" is in SOURCE
   seconds of that clip's file. clip = index into your clips list.
 - lower_thirds: name + role of a speaker when known from the request or the speech.
-- title: an opening title only when it helps (event name, lesson name). outro: only if useful (e.g. call to action).
-- music: pick a track only if music files were supplied, or the customer asked for music. Volume 0.10-0.25 under
-  speech, 0.35-0.6 for a video without speech. It ducks automatically under speech.
+- title: for vertical social videos ALWAYS open with a hook title: 3-6 words that make people stay (a question
+  or a promise taken from the content, e.g. "הסוד שאף אחד לא מספר"), 2-3 seconds. For events/lessons: the
+  event or lesson name. outro: only if useful (e.g. call to action).
+- music: if the customer supplied music, use it. Otherwise, if library tracks are available, add a fitting one
+  by default (calm/warm under talking, upbeat for energetic content) unless the customer asked for no music or
+  it's a eulogy/very serious content. Volume 0.10-0.16 under speech, 0.35-0.6 for a video without speech. It
+  ducks automatically under speech. The engine adds light sound effects (whoosh on transitions, pop on key
+  words) and a quick zoom on each key word by itself.
 - thumbnail: the most expressive frame (a face with emotion, a key moment) and a 2-4 word punchy title.
 - All texts in Hebrew unless the material/request is in another language. Keep spelling correct.
 """
