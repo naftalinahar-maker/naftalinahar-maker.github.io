@@ -10,7 +10,7 @@ media_dir holds the customer's files. A file whose name starts with "logo__" is 
 Needs env GEMINI_API_KEY. Optional GEMINI_MODEL.
 """
 import json, os, re, subprocess, time
-import edit, speech
+import edit, speech, music as music_lib
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp", ".mts"}
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
@@ -114,6 +114,11 @@ def _plan_schema(files, music):
         "music": {"type": ["object", "null"], "properties": {
             "file": {"type": "string", "enum": music or ["none"]}, "volume": {"type": "number"}},
             "required": ["file", "volume"]},
+        "stock_music": {"type": "object", "description": "music from the free online library, used when 'music' is null", "properties": {
+            "want": {"type": "boolean"},
+            "query": {"type": "string", "description": "2-4 English words: mood + instrument/genre, e.g. 'calm piano ambient', 'uplifting acoustic guitar', 'emotional cinematic strings', 'happy ukulele'"},
+            "volume": {"type": "number"}},
+            "required": ["want", "query", "volume"]},
         "progress_bar": {"type": "boolean"},
         "outro": {"type": ["object", "null"], "properties": {"text": {"type": "string"}, "subtext": {"type": "string"}},
                   "required": ["text", "subtext"]},
@@ -121,7 +126,7 @@ def _plan_schema(files, music):
             "clip": {"type": "integer"}, "at": {"type": "number"}, "text": {"type": "string"}, "subtext": {"type": "string"}},
             "required": ["clip", "at", "text", "subtext"]}},
         "required": ["summary_he", "title", "clips", "look", "subtitles", "subtitle_style", "texts", "lower_thirds",
-                     "music", "progress_bar", "outro", "thumbnail"]}
+                     "music", "stock_music", "progress_bar", "outro", "thumbnail"]}
 
 
 EDITOR_GUIDE = """You are the senior video editor of "Nachman Productions" (נחמן הפקות), an Israeli editing studio.
@@ -163,9 +168,10 @@ Rules:
 - title: for vertical social videos ALWAYS open with a hook title: 3-6 words that make people stay (a question
   or a promise taken from the content, e.g. "הסוד שאף אחד לא מספר"), 2-3 seconds. For events/lessons: the
   event or lesson name. outro: only if useful (e.g. call to action).
-- music: if the customer supplied music, use it. Otherwise, if library tracks are available, add a fitting one
-  by default (calm/warm under talking, upbeat for energetic content) unless the customer asked for no music or
-  it's a eulogy/very serious content. Volume 0.10-0.16 under speech, 0.35-0.6 for a video without speech. It
+- music: if the customer supplied music, use it. Otherwise, if the studio's library tracks fit, use one. Otherwise
+  set music=null and stock_music.want=true with a mood query: the engine downloads a fitting track from a large
+  free library by itself. Add music by default (calm/warm under talking, upbeat for energetic content) unless
+  the customer asked for no music or it's a eulogy/very serious content (then stock_music.want=false). Volume 0.10-0.16 under speech, 0.35-0.6 for a video without speech. It
   ducks automatically under speech. The engine adds light sound effects (whoosh on transitions, pop on key
   words) and a quick zoom on each key word by itself.
 - thumbnail: the most expressive frame (a face with emotion, a key moment) and a 2-4 word punchy title.
@@ -254,7 +260,17 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     except Exception as e:
         log(f"review pass failed, keeping the draft: {e}")
     log("plan: " + plan.get("summary_he", ""))
-    return plan_to_recipe(plan, order, info, transcripts, logo, media_dir)
+    r = plan_to_recipe(plan, order, info, transcripts, logo, media_dir)
+    sm = plan.get("stock_music") or {}
+    if not r.get("music") and sm.get("want") and sm.get("query"):
+        name, credit = music_lib.fetch(sm["query"], r.get("_seconds", 60), media_dir, log, seed=order.get("name"))
+        if name:
+            r["music"] = {"file": name, "volume": min(0.6, max(0.05, float(sm.get("volume", 0.14))))}
+            if credit:
+                r["credits"] = "Music: " + credit
+                r["summary_he"] = (r.get("summary_he", "") + "\n\nקרדיט למוזיקה (חובה לפי הרישיון, אפשר להדביק בתיאור הסרטון): " + credit).strip()
+    r.pop("_seconds", None)
+    return r
 
 
 ONCE = ("flash", "blur_in")                 # effects that belong at the start of a clip only
@@ -387,4 +403,5 @@ def plan_to_recipe(plan, order, info, transcripts, logo, media_dir):
     r["thumbnail"] = {"time": round(min(total - 0.1, _map_time(clips, starts, i, at)), 2),
                       "text": th.get("text", ""), "subtext": th.get("subtext", "")}
     r["summary_he"] = plan.get("summary_he", "")
+    r["_seconds"] = total
     return r
