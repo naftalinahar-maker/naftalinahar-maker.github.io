@@ -35,6 +35,7 @@ All file paths in the recipe are relative to the recipe's folder. Only "clips" i
 }
 """
 import json, os, re, subprocess, sys, shutil, tempfile, argparse, itertools
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -42,6 +43,7 @@ FONTS = os.path.join(HERE, "fonts")
 SIZES = {"reels": (1080, 1920), "story": (1080, 1920), "tiktok": (1080, 1920), "youtube": (1920, 1080),
          "square": (1080, 1080), "portrait": (1080, 1350)}
 FPS = 30
+KEY_COLOR = "&H0032E632"   # the studio's green for key words in subtitles (ASS = &HAABBGGRR)
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 # intermediate clips: very fast, visually lossless. Final pass: high quality
 MID = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "12"]
@@ -55,8 +57,9 @@ TRANSITIONS = ("fade fadeblack fadewhite fadegrays dissolve wipeleft wiperight w
                "radial distance pixelize diagtl diagtr diagbl diagbr hlslice hrslice vuslice vdslice hblur squeezeh "
                "squeezev zoomin vertopen vertclose horzopen horzclose hlwind hrwind coverleft coverright coverup "
                "coverdown revealleft revealright revealup revealdown").split()
-AUTO_POOL = ["fade", "smoothleft", "circleopen", "slideup", "dissolve", "zoomin", "fadewhite", "radial",
-             "smoothright", "hblur", "coverleft", "diagtl"]
+# "auto" = calm, professional transitions (the flashy ones only when a clip asks for them by name)
+AUTO_POOL = ["fade", "smoothleft", "dissolve", "slideup", "fadeblack", "smoothright", "fade", "hblur"]
+CUTS = ("none", "cut")
 
 # whole-video colour grades
 LOOKS = {
@@ -73,12 +76,52 @@ LOOKS = {
     "moody": "eq=contrast=1.15:brightness=-0.04:saturation=0.8,vignette=PI/4",
 }
 
+LOOKS["pro"] = "curves=master='0/0 0.25/0.235 0.75/0.775 1/1',vibrance=intensity=0.12"   # gentle S-curve + vibrance
+
+
+def auto_color(src, ss, d):
+    """Like a colourist's first pass: measure a few frames and fix exposure and colour cast.
+    Returns a filter string (or "" when the clip already looks right)."""
+    n = 6
+    vals = []
+    for k in range(n):
+        t = ss + d * (k + 0.5) / n
+        p = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1",
+                            "-vf", "scale=96:-2", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if p.stdout: vals.append(np.frombuffer(p.stdout, np.uint8).reshape(-1, 3))
+    if not vals: return ""
+    px = np.concatenate(vals).astype(np.float32) / 255
+    luma = px @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    lo, med, hi = np.percentile(luma, [1, 50, 99])
+    f = []
+    # levels: stretch a washed-out / dark range, gently (half way to full range)
+    imin, imax = max(0.0, lo * 0.5), min(1.0, 1 - (1 - hi) * 0.5)
+    if imin > 0.015 or imax < 0.985:
+        f.append(f"colorlevels=rimin={imin:.3f}:gimin={imin:.3f}:bimin={imin:.3f}:rimax={imax:.3f}:gimax={imax:.3f}:bimax={imax:.3f}")
+        med = (med - imin) / max(0.2, imax - imin)
+    # exposure: bring the middle tones to a pleasant level (too bright sun / dark room)
+    # (lift dark footage; only tame clearly over-exposed footage, and gently: phone video is rarely too dark-looking)
+    target = 0.45 if med < 0.45 else 0.62
+    if (med < 0.40 or med > 0.68) and 0.03 < med < 0.97:
+        g = float(np.clip(np.log(target) / np.log(med), 0.9, 1.35))
+        f.append(f"eq=gamma={g:.3f}")
+    # white balance: neutralise a colour cast measured on the mid-tones (half strength - keep the mood)
+    mid = px[(luma > 0.25) & (luma < 0.8)]
+    if len(mid) > 100:
+        m = mid.mean(axis=0); g0 = m.mean()
+        sh = np.clip((g0 - m) * 0.5, -0.06, 0.06)
+        if np.abs(sh).max() > 0.012:
+            f.append(f"colorbalance=rm={sh[0]:.3f}:gm={sh[1]:.3f}:bm={sh[2]:.3f}")
+    return ",".join(f)
+
+
 # per-clip effects ({W},{H},{n}=frames,{fps} are filled in)
 EFFECTS = {
     **LOOKS,
-    "zoom_in": "zoompan=z='1+0.12*on/{n}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={W}x{H}:fps={fps}",
-    "zoom_out": "zoompan=z='1.12-0.12*on/{n}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={W}x{H}:fps={fps}",
-    "punch_in": "zoompan=z='if(lt(on,{n}/2),1,1.18)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={W}x{H}:fps={fps}",
+    # slow, smooth push in / pull out (eased, on a 2x picture so it doesn't wobble), framed a bit above centre (faces)
+    "zoom_in": "scale={W2}:{H2}:flags=bicubic,zoompan=z='1+0.1*(0.5-0.5*cos(PI*on/{n}))':x='iw/2-iw/zoom/2':y='(ih-ih/zoom)*0.4':d=1:s={W}x{H}:fps={fps}",
+    "zoom_out": "scale={W2}:{H2}:flags=bicubic,zoompan=z='1.1-0.1*(0.5-0.5*cos(PI*on/{n}))':x='iw/2-iw/zoom/2':y='(ih-ih/zoom)*0.4':d=1:s={W}x{H}:fps={fps}",
+    "punch_in": "zoompan=z='if(lt(on,{n}/2),1,1.15)':x='iw/2-iw/zoom/2':y='(ih-ih/zoom)*0.4':d=1:s={W}x{H}:fps={fps}",
     "shake": "crop=iw*0.96:ih*0.96:x='iw*0.02+iw*0.012*sin(t*31)':y='ih*0.02+ih*0.012*cos(t*23)',scale={W}:{H}",
     "flash": "fade=t=in:st=0:d=0.35:color=white",
     "blur_in": "gblur=sigma=18:enable='lt(t,0.25)',gblur=sigma=8:enable='between(t,0.25,0.5)'",
@@ -173,9 +216,11 @@ def fit_chain(mode, sw, sh, W, H, src, ss, d, tmp, idx):
 
 def effect_chain(names, W, H, d):
     out, n = [], max(1, int(d * FPS))
+    k = 2 if W * H <= 1920 * 1080 else 1.5   # supersampling for smooth zooms (less at 4K: it's heavy)
+    W2, H2 = int(W * k) // 2 * 2, int(H * k) // 2 * 2
     for e in names or []:
         f = EFFECTS.get(e)
-        if f: out.append(f.format(W=W, H=H, n=n, fps=FPS))
+        if f: out.append(f.format(W=W, H=H, W2=W2, H2=H2, n=n, fps=FPS))
     return ",".join(out)
 
 
@@ -220,6 +265,13 @@ def norm_clip(clip, base, W, H, r, tmp, idx):
                 pass
         if r.get("enhance_video", True) and VCLEAN:
             fitc = f"{VCLEAN},{fitc}"
+        if r.get("auto_color", True):
+            ac = auto_color(src, ss, d)
+            if ac: fitc = f"{ac},{fitc}"
+        punch = float(clip.get("punch", 1) or 1)
+        if punch > 1.001:   # a closer framing of the same shot (hides jump cuts), a bit above centre where faces are
+            pw, ph = int(W * punch) // 2 * 2, int(H * punch) // 2 * 2
+            fitc += f",scale={pw}:{ph}:flags=bicubic,crop={W}:{H}:{(pw - W) // 2}:{int((ph - H) * 0.35)}"
         fx = effect_chain(eff, W, H, od)
         tail = ""
         if "freeze_end" in eff:
@@ -233,12 +285,16 @@ def norm_clip(clip, base, W, H, r, tmp, idx):
             while sp < 0.5: at.append("atempo=0.5"); sp /= 0.5
             at.append(f"atempo={sp}")
             achain = (f"[0:a]aresample=48000,aformat=channel_layouts=stereo,{','.join(at)},"
-                      f"volume={clip.get('volume', 1)}{ENH},apad[a]")
+                      f"volume={clip.get('volume', 1)}{ENH},afade=t=in:d=0.015,apad[a]")
             fc, amap = vchain + ";" + achain, "[a]"
         else:
             cmd += ["-f", "lavfi", "-t", str(od), "-i", "anullsrc=r=48000:cl=stereo"]
             fc, amap = vchain, "1:a"
         cmd += ["-filter_complex", fc, "-map", "[v]", "-map", amap, "-t", f"{od:.3f}"]
+    if not os.path.splitext(src)[1].lower() in IMG_EXT and has_audio and not clip.get("mute"):
+        # a tiny fade at the end of every piece: hard cuts without a click
+        i = cmd.index("-filter_complex") + 1
+        cmd[i] = cmd[i].replace(",apad[a]", f",apad,afade=t=out:st={max(0, od - 0.025):.3f}:d=0.025[a]")
     cmd += [*MID, "-c:a", "pcm_s16le", "-ar", "48000", out.replace(".mp4", ".mov")]
     run(cmd)
     out = out.replace(".mp4", ".mov")
@@ -262,21 +318,41 @@ def pick_transitions(r, n):
     for i in range(n - 1):
         t = (r["clips"][i].get("transition") if i < len(r["clips"]) else None) or g
         if t == "auto": t = next(pool)
-        if t not in TRANSITIONS and t not in ("none", "cut"): t = "fade"
+        if t not in TRANSITIONS and t not in CUTS: t = "fade"
         res.append(t)
     return res
 
 
-def xfade_graph(clips, r):
+def glue_cuts(clips, trans, tmp):
+    """Join every run of clips that meet with a hard cut into one file (frame-exact, no overlap).
+    Returns (groups, transitions between the groups)."""
+    groups, gtrans, run_ = [], [], [clips[0]]
+    for i in range(1, len(clips) + 1):
+        if i < len(clips) and trans[i - 1] in CUTS:
+            run_.append(clips[i]); continue
+        if len(run_) == 1:
+            groups.append(run_[0])
+        else:
+            lst = os.path.join(tmp, f"g{len(groups)}.txt")
+            open(lst, "w").write("".join(f"file '{p}'\n" for p, _ in run_))
+            out = os.path.join(tmp, f"g{len(groups)}.mov")
+            run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out])
+            groups.append((out, sum(d for _, d in run_)))
+        if i < len(clips):
+            gtrans.append(trans[i - 1]); run_ = [clips[i]]
+    return groups, gtrans
+
+
+def xfade_graph(clips, r, trans=None):
     """Filter-graph lines that join the clips with transitions. Returns (lines, vlabel, alabel, total, starts)."""
     if len(clips) == 1:
         return [], "[0:v]", "[0:a]", clips[0][1], [0.0]
-    trans = pick_transitions(r, len(clips))
+    trans = trans or pick_transitions(r, len(clips))
     td0 = float(r.get("transition_duration", 0.6))
     parts, vprev, aprev, off, starts = [], "[0:v]", "[0:a]", 0.0, [0.0]
     for i in range(1, len(clips)):
         t = trans[i - 1]
-        if t in ("none", "cut"):
+        if t in CUTS:
             t, td = "fade", 0.04
         else:
             td = min(td0, clips[i - 1][1] / 2.5, clips[i][1] / 2.5)
@@ -324,18 +400,40 @@ ANIM = {
 }
 
 
-def word_chunks(seg, max_words=3):
+def _bare(w):
+    return re.sub(r"[^\w\u0590-\u05FF']", "", w).lower()
+
+
+def word_chunks(seg, max_words=3, max_chars=16):
+    """Split a subtitle into short bursts that follow the speech. Returns (start, end, text, is_key):
+    the segment's key word ("emphasis") gets a burst of its own so it can be shown big."""
     words = str(seg["text"]).split()
     if not words: return []
     s, e = t2s(seg["start"]), t2s(seg["end"])
+    keys = seg.get("emphasis") or []
+    if isinstance(keys, str): keys = [keys]
+    keys = {_bare(k) for k in keys if _bare(k)}
+    is_key = lambda w: _bare(w) in keys
     tot = sum(len(w) + 2 for w in words)
     out, t, i = [], s, 0
     while i < len(words):
-        grp = words[i:i + max_words]
-        for k, w in enumerate(grp):
-            if re.search(r"[,.!?:;]$", w): grp = grp[:k + 1]; break
+        if is_key(words[i]):
+            grp = [words[i]]
+        else:
+            grp = []
+            for w in words[i:i + max_words]:
+                if is_key(w) or (grp and len(" ".join(grp + [w])) > max_chars): break
+                grp.append(w)
+                if re.search(r"[,.!?:;]$", w): break
         dur = (e - s) * sum(len(w) + 2 for w in grp) / tot
-        out.append((t, t + dur, " ".join(grp))); t += dur; i += len(grp)
+        txt = " ".join(grp)
+        key = len(grp) == 1 and is_key(grp[0])
+        if out and not key and not out[-1][3] and len(grp) == 1 and len(_bare(grp[0])) <= 3:
+            ps, _, ptxt, _ = out[-1]   # a lonely little word ("לי", "את") joins the burst before it
+            out[-1] = (ps, t + dur, ptxt + " " + txt, False)
+        else:
+            out.append((t, t + dur, txt, key))
+        t += dur; i += len(grp)
     return out
 
 
@@ -351,11 +449,13 @@ def build_ass(r, base, W, H, total, path):
         f"{outl*u:.0f},{shad*u:.0f},{align},70,70,{mv},-1")
     styles = {
         "Title": S(100, "&H00FFFFFF", "&H64000000", 1, 6, 3, 5, 0),
+        "Hook": S(86, "&H00FFFFFF", "&H00000000", 3, 22, 0, 5, 0, "&H00249A1E"),
         "Text": S(72, "&H00FFFFFF", "&H64000000", 1, 5, 2, 5, 0),
         "SubBox": S(58, "&H00FFFFFF", "&H50000000", 3, 14, 0, 2, sub_y),
         "SubOutline": S(62, "&H00FFFFFF", "&H80000000", 1, 5, 2, 2, sub_y),
         "SubReels": S(78, "&H0000E5FF", "&H80000000", 1, 7, 3, 2, sub_y),
-        "SubWords": S(96, "&H00FFFFFF", "&H80000000", 1, 8, 4, 2, sub_y),
+        "SubWords": S(90, "&H00FFFFFF", "&H90000000", 1, 8, 3, 2, sub_y),
+        "SubKey": S(150, KEY_COLOR, "&H90000000", 1, 10, 4, 2, sub_y),
         "LowerT": S(66, "&H00FFFFFF", "&H00000000", 3, 18, 0, 1, 0, "&H00A0501E"),
         "LowerS": S(46, "&H00202020", "&H00000000", 3, 12, 0, 1, 0, "&H0000D7FF"),
     }
@@ -366,7 +466,7 @@ def build_ass(r, base, W, H, total, path):
             "MarginL, MarginR, MarginV, Encoding\n" + "".join(f"Style: {k},{v}\n" for k, v in styles.items()) +
             "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     ev = []
-    posmap = {"top": int(H * 0.14), "center": H // 2, "bottom": int(H * 0.8)}
+    posmap = {"top": int(H * 0.14), "center": H // 2, "bottom": int(H * 0.8), "hook": int(H * 0.6)}
 
     def text_event(t, style, layer, default_pos):
         s = t2s(t.get("start", 0)); e = t2s(t.get("end", s + 3))
@@ -380,7 +480,10 @@ def build_ass(r, base, W, H, total, path):
         ev.append(f"Dialogue: {layer},{ass_time(s)},{ass_time(e)},{style},,0,0,0,,{{\\an5{place}{size}{a}{col}}}{esc(t['text'])}")
 
     if r.get("title"):
-        text_event({"position": "center", "end": 3.5, **r["title"]}, "Title", 3, "center")
+        if vert:   # social video: the opening hook in a green box, below the face and above the subtitles
+            text_event({"end": 3.5, "anim": "bounce", **r["title"], "position": "hook"}, "Hook", 3, "hook")
+        else:
+            text_event({"position": "center", "end": 3.5, **r["title"]}, "Title", 3, "center")
     for t in r.get("texts", []):
         text_event(t, "Text", 2, "top")
     for lt in r.get("lower_thirds", []):
@@ -394,10 +497,14 @@ def build_ass(r, base, W, H, total, path):
     if isinstance(subs, str): subs = parse_srt(os.path.join(base, subs))
     for sb in subs or []:
         if sub_name == "SubWords":
-            for k, (s, e, txt) in enumerate(word_chunks(sb)):
-                col = "\\c&H0000E5FF&" if k % 2 else ""
-                ev.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},SubWords,,0,0,0,,"
-                          f"{{\\fscx70\\fscy70\\t(0,90,\\fscx108\\fscy108)\\t(90,160,\\fscx100\\fscy100){col}}}{esc(txt)}")
+            # house style: short white bursts with a dark outline; the key word pops alone, big and green
+            for s, e, txt, key in word_chunks(sb):
+                if key:
+                    ev.append(f"Dialogue: 1,{ass_time(s)},{ass_time(e)},SubKey,,0,0,0,,"
+                              f"{{\\fscx55\\fscy55\\t(0,110,\\fscx112\\fscy112)\\t(110,200,\\fscx100\\fscy100)}}{esc(txt)}")
+                else:
+                    ev.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},SubWords,,0,0,0,,"
+                              f"{{\\fscx85\\fscy85\\t(0,80,\\fscx100\\fscy100)}}{esc(txt)}")
         else:
             ev.append(f"Dialogue: 0,{ass_time(t2s(sb['start']))},{ass_time(t2s(sb['end']))},{sub_name},,0,0,0,,{esc(sb['text'])}")
     if r.get("outro"):
@@ -410,14 +517,75 @@ def build_ass(r, base, W, H, total, path):
 
 
 # ---------------------------------------------------------------- final pass (join + grade + text + logo + music)
+def subtitle_items(r, base):
+    subs = r.get("subtitles")
+    if isinstance(subs, str): subs = parse_srt(os.path.join(base, subs))
+    return subs or []
+
+
+def key_moments(r, base):
+    """(start, end) of every key word that pops on screen (the green ones)."""
+    if r.get("subtitle_style", "words") != "words": return []
+    out = []
+    for sb in subtitle_items(r, base):
+        for s, e, _, key in word_chunks(sb):
+            if key: out.append((s, e))
+    return out
+
+
+def _sfx_whoosh(sr, d=0.55):
+    n = int(sr * d); t = np.arange(n) / sr
+    x = np.random.default_rng(7).standard_normal(n)
+    # noise swept through a moving band-pass: a soft "whoosh"
+    out, lp, bp = np.zeros(n), 0.0, 0.0
+    for i in range(n):
+        f = 400 + 3200 * np.sin(np.pi * t[i] / d) ** 2
+        a = 2 * np.pi * f / sr
+        lp += a * (x[i] - lp); bp += a * (lp - bp)
+        out[i] = lp - bp
+    env = np.sin(np.pi * t / d) ** 2
+    return out * env / (np.abs(out).max() + 1e-9)
+
+
+def _sfx_pop(sr, d=0.11):
+    t = np.arange(int(sr * d)) / sr
+    f = 1400 * np.exp(-t * 25) + 380
+    return np.sin(2 * np.pi * np.cumsum(f) / sr) * np.exp(-t * 38)
+
+
+def sfx_track(events, total, path, sr=48000):
+    """One audio file with all the small sound effects (whoosh on transitions, pop on key words)."""
+    import wave
+    buf = np.zeros(int(sr * (total + 1)))
+    snd = {"whoosh": (_sfx_whoosh(sr), 0.30), "pop": (_sfx_pop(sr), 0.16)}
+    for kind, at in events:
+        x, vol = snd[kind]
+        i = int(max(0, at - (len(x) / sr / 2 if kind == "whoosh" else 0)) * sr)
+        j = min(len(buf), i + len(x)); buf[i:j] += x[: j - i] * vol
+    pcm = (np.clip(buf, -1, 1) * 32767).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(np.repeat(pcm, 2).tobytes())
+
+
 def finish(clips, r, base, W, H, tmp, out, enc):
     inputs = []
+    trans = pick_transitions(r, len(clips))
+    if r.get("outro") and trans and trans[-1] in CUTS: trans[-1] = "fade"
+    clips, trans = glue_cuts(clips, trans, tmp)
     for p, _ in clips: inputs += ["-i", p]
-    fc, v, a, total, starts = xfade_graph(clips, r)
+    fc, v, a, total, starts = xfade_graph(clips, r, trans)
     idx = len(clips)
     look = r.get("look")
     if look in LOOKS:
         fc.append(f"{v}{LOOKS[look]}[vg]"); v = "[vg]"
+    keys = key_moments(r, base)
+    if keys and r.get("key_zoom", True):   # a quick punch-in on every key word, in sync with the green word
+        en = "+".join(f"between(t,{a:.2f},{b + 0.25:.2f})" for a, b in keys)
+        zw, zh = int(W * 1.08) // 2 * 2, int(H * 1.08) // 2 * 2
+        fc.append(f"{v}split[kz0][kz1]")
+        fc.append(f"[kz1]scale={zw}:{zh},crop={W}:{H}:{(zw - W) // 2}:{int((zh - H) * 0.35)}[kz2]")
+        fc.append(f"[kz0][kz2]overlay=0:0:enable='{en}'[vk]"); v = "[vk]"
     ass = os.path.join(tmp, "t.ass")
     if build_ass(r, base, W, H, total, ass):
         fc.append(f"{v}subtitles='{ffpath(ass)}':fontsdir='{ffpath(FONTS)}'[vs]"); v = "[vs]"
@@ -452,6 +620,16 @@ def finish(clips, r, base, W, H, tmp, out, enc):
         else:
             fc.append(f"{a}[mu]amix=inputs=2:duration=first:normalize=0[am]")
         a = "[am]"; idx += 1
+    if r.get("sfx", True):   # light sound design, like a professional edit
+        ev = [("whoosh", starts[i] + min(float(r.get("transition_duration", 0.6)), 0.6) / 2)
+              for i in range(1, len(starts)) if trans[i - 1] not in CUTS]
+        ev += [("pop", a0) for a0, _ in keys]
+        if r.get("title"): ev.append(("whoosh", t2s(r["title"].get("start", 0)) or 0.15))
+        if ev:
+            sfx = os.path.join(tmp, "sfx.wav"); sfx_track(ev, total, sfx)
+            inputs += ["-i", sfx]
+            fc.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo[sx]")
+            fc.append(f"{a}[sx]amix=inputs=2:duration=first:normalize=0[asx]"); a = "[asx]"; idx += 1
     if fo: fc.append(f"{a}afade=t=out:st={max(0, total - fo):.3f}:d={fo}[af]"); a = "[af]"
     fc.append(f"{a}loudnorm=I=-15:TP=-1.5:LRA=11,aresample=48000[ao]"); a = "[ao]"
     if v.startswith("[") and v[1:-1].count(":"):  # raw input label -> pass through a named filter
