@@ -150,8 +150,9 @@ Rules:
   sentence, flash on a reveal, slowmo for a beautiful moment, freeze_end before a title, bw/sepia for memories,
   stabilize for a clip that is visibly shaky (handheld walking, running) - not for steady shots. Never put
   shake, rgb_split, glow, grain or mirror on a talking person unless asked.
-- look: one colour grade for the whole video (natural is a safe default; cinematic for events/weddings,
-  warm for family/food, vivid for social media).
+- look: one colour grade for the whole video. Every clip is already auto-corrected (exposure, white balance).
+  "pro" (gentle contrast + vibrance) is the default; cinematic for events/weddings, warm for family/food,
+  vivid for energetic social media.
 - Subtitles: almost always true when there is speech (most viewers watch muted). "words" style (the studio's
   look: short white bursts, key words big in green) for vertical social videos, "box" for wide/YouTube,
   unless asked otherwise.
@@ -169,6 +170,22 @@ Rules:
   words) and a quick zoom on each key word by itself.
 - thumbnail: the most expressive frame (a face with emotion, a key moment) and a 2-4 word punchy title.
 - All texts in Hebrew unless the material/request is in another language. Keep spelling correct.
+"""
+
+
+REVIEW_GUIDE = """
+You are now the SENIOR editor reviewing the draft plan below, made by a junior editor for the request above.
+Watch the materials again and fix the plan so the video feels like a top professional made it. Check:
+1. Hook: do the first 3 seconds grab attention (strongest sentence/moment + hook title)? If not, fix it.
+2. Story: is there a clear beginning, middle and a satisfying ending (a conclusion or call to action, not a
+   sentence cut in the middle)? Ranges must start and end on whole sentences (see the transcripts).
+3. Waste: remove repeated ideas, false starts, filler, weak or off-topic parts, long setup. Keep the length
+   the customer asked for (reels: usually 30-60 s).
+4. Visual variety: if there are several files (close-ups, b-roll, different angles), use them over long
+   talking parts instead of one long shot.
+5. Restraint: plain cuts inside a talk, few calm transitions, few effects, short on-screen texts.
+6. Subtitles, title, thumbnail and texts in correct, natural language.
+Return the complete FINAL plan in the same format (not a list of comments). Draft plan:
 """
 
 
@@ -229,7 +246,13 @@ def make_recipe(order, media_dir, log=print, tmp=None):
            f"Transcripts (seconds from start of each file): {json.dumps(transcripts, ensure_ascii=False)}\n")
     contents.append(req)
     names = [it["file"] for it in info]
-    plan = _gen(cl, contents, _plan_schema(names, music), log, low_res=True)
+    schema = _plan_schema(names, music)
+    plan = _gen(cl, contents, schema, log, low_res=True)
+    log("draft plan: " + plan.get("summary_he", ""))
+    try:   # second pass: a senior editor reviews the draft and fixes it (the biggest quality jump for little cost)
+        plan = _gen(cl, contents + [REVIEW_GUIDE + json.dumps(plan, ensure_ascii=False)], schema, log, low_res=True)
+    except Exception as e:
+        log(f"review pass failed, keeping the draft: {e}")
     log("plan: " + plan.get("summary_he", ""))
     return plan_to_recipe(plan, order, info, transcripts, logo, media_dir)
 

@@ -76,6 +76,45 @@ LOOKS = {
     "moody": "eq=contrast=1.15:brightness=-0.04:saturation=0.8,vignette=PI/4",
 }
 
+LOOKS["pro"] = "curves=master='0/0 0.25/0.235 0.75/0.775 1/1',vibrance=intensity=0.12"   # gentle S-curve + vibrance
+
+
+def auto_color(src, ss, d):
+    """Like a colourist's first pass: measure a few frames and fix exposure and colour cast.
+    Returns a filter string (or "" when the clip already looks right)."""
+    n = 6
+    vals = []
+    for k in range(n):
+        t = ss + d * (k + 0.5) / n
+        p = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", src, "-frames:v", "1",
+                            "-vf", "scale=96:-2", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if p.stdout: vals.append(np.frombuffer(p.stdout, np.uint8).reshape(-1, 3))
+    if not vals: return ""
+    px = np.concatenate(vals).astype(np.float32) / 255
+    luma = px @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    lo, med, hi = np.percentile(luma, [1, 50, 99])
+    f = []
+    # levels: stretch a washed-out / dark range, gently (half way to full range)
+    imin, imax = max(0.0, lo * 0.5), min(1.0, 1 - (1 - hi) * 0.5)
+    if imin > 0.015 or imax < 0.985:
+        f.append(f"colorlevels=rimin={imin:.3f}:gimin={imin:.3f}:bimin={imin:.3f}:rimax={imax:.3f}:gimax={imax:.3f}:bimax={imax:.3f}")
+        med = (med - imin) / max(0.2, imax - imin)
+    # exposure: bring the middle tones to a pleasant level (too bright sun / dark room)
+    # (lift dark footage; only tame clearly over-exposed footage, and gently: phone video is rarely too dark-looking)
+    target = 0.45 if med < 0.45 else 0.62
+    if (med < 0.40 or med > 0.68) and 0.03 < med < 0.97:
+        g = float(np.clip(np.log(target) / np.log(med), 0.9, 1.35))
+        f.append(f"eq=gamma={g:.3f}")
+    # white balance: neutralise a colour cast measured on the mid-tones (half strength - keep the mood)
+    mid = px[(luma > 0.25) & (luma < 0.8)]
+    if len(mid) > 100:
+        m = mid.mean(axis=0); g0 = m.mean()
+        sh = np.clip((g0 - m) * 0.5, -0.06, 0.06)
+        if np.abs(sh).max() > 0.012:
+            f.append(f"colorbalance=rm={sh[0]:.3f}:gm={sh[1]:.3f}:bm={sh[2]:.3f}")
+    return ",".join(f)
+
+
 # per-clip effects ({W},{H},{n}=frames,{fps} are filled in)
 EFFECTS = {
     **LOOKS,
@@ -226,6 +265,9 @@ def norm_clip(clip, base, W, H, r, tmp, idx):
                 pass
         if r.get("enhance_video", True) and VCLEAN:
             fitc = f"{VCLEAN},{fitc}"
+        if r.get("auto_color", True):
+            ac = auto_color(src, ss, d)
+            if ac: fitc = f"{ac},{fitc}"
         punch = float(clip.get("punch", 1) or 1)
         if punch > 1.001:   # a closer framing of the same shot (hides jump cuts), a bit above centre where faces are
             pw, ph = int(W * punch) // 2 * 2, int(H * punch) // 2 * 2
@@ -385,7 +427,13 @@ def word_chunks(seg, max_words=3, max_chars=16):
                 if re.search(r"[,.!?:;]$", w): break
         dur = (e - s) * sum(len(w) + 2 for w in grp) / tot
         txt = " ".join(grp)
-        out.append((t, t + dur, txt, len(grp) == 1 and is_key(grp[0]))); t += dur; i += len(grp)
+        key = len(grp) == 1 and is_key(grp[0])
+        if out and not key and not out[-1][3] and len(grp) == 1 and len(_bare(grp[0])) <= 3:
+            ps, _, ptxt, _ = out[-1]   # a lonely little word ("לי", "את") joins the burst before it
+            out[-1] = (ps, t + dur, ptxt + " " + txt, False)
+        else:
+            out.append((t, t + dur, txt, key))
+        t += dur; i += len(grp)
     return out
 
 
