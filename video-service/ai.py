@@ -313,7 +313,11 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     except Exception as e:
         log(f"review pass failed, keeping the draft: {e}")
     log("plan: " + plan.get("summary_he", ""))
-    r = plan_to_recipe(plan, order, info, transcripts, logo, media_dir)
+    return finish_recipe(plan_to_recipe(plan, order, info, transcripts, logo, media_dir), plan, order, media_dir, log)
+
+
+def finish_recipe(r, plan, order, media_dir, log=print):
+    """Steps after the plan is mapped to the timeline: stock music and narration."""
     sm = plan.get("stock_music") or {}
     if not r.get("music") and sm.get("want") and sm.get("query"):
         name, credit = music_lib.fetch(sm["query"], r.get("_seconds", 60), media_dir, log, seed=order.get("name"))

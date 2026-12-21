@@ -35,17 +35,24 @@ jobs:
           REQ: "תוסיף דיבור וטקסט וכל מה שצריך כדי שזה ייראה מקצועי. סרטון על החיים בעיר."
         run: |
           mkdir -p /tmp/out
+          cp .github/demo/street-plan.json /tmp/plan.json
           for side in before after; do
             code=$([ $side = before ] && echo /tmp/old/video-service || echo $GITHUB_WORKSPACE/video-service)
             ( cd $code && python - "$side" <<'PY'
           import json, os, sys, ai, edit
           side = sys.argv[1]; m = f"/tmp/{side}/media"
           order = {"request": os.environ["REQ"], "formats": ["reels"], "quality": "hd", "name": side}
-          r = ai.make_recipe(order, m, log=print)
+          if os.environ.get("GEMINI_API_KEY"):
+              r = ai.make_recipe(order, m, log=print)
+          else:   # no AI key on GitHub: the edit plan is the hand-written one in .github/demo
+              plan = json.load(open("/tmp/plan.json"))
+              dur, ha, w, h = edit.probe(m + "/street.mp4")
+              info = [{"file": "street.mp4", "type": "video", "seconds": round(dur, 2), "width": w, "height": h, "has_audio": ha}]
+              r = ai.plan_to_recipe(plan, order, info, {}, None, m)
+              if hasattr(ai, "finish_recipe"): r = ai.finish_recipe(r, plan, order, m, log=print)
           json.dump(r, open(f"/tmp/out/{side}.json", "w"), ensure_ascii=False, indent=1)
           made = edit.render(r, m, f"/tmp/out/{side}", log=print)
           print("::notice::", side, json.dumps(made))
-          print("::notice::summary", side, r.get("summary_he", "")[:300])
           PY
             ) || echo "::warning::$side failed"
           done
