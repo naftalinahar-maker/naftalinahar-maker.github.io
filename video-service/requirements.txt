@@ -4,3 +4,4 @@ ai-edge-litert>=1.2
 numpy
 pillow
 edge-tts>=7.0
+faster-whisper>=1.1

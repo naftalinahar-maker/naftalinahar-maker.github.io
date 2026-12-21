@@ -10,7 +10,7 @@ media_dir holds the customer's files. A file whose name starts with "logo__" is 
 Needs env GEMINI_API_KEY. Optional GEMINI_MODEL.
 """
 import json, os, re, subprocess, time
-import edit, speech, music as music_lib
+import edit, speech, asr, music as music_lib
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp", ".mts"}
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
@@ -68,7 +68,44 @@ SEG_SCHEMA = {"type": "object", "properties": {
     "required": ["language", "segments"]}
 
 
+MARK_SCHEMA = {"type": "object", "properties": {"marks": {"type": "array", "items": {"type": "object", "properties": {
+    "i": {"type": "integer"}, "filler": {"type": "boolean"}, "emphasis": {"type": "string"}},
+    "required": ["i", "filler", "emphasis"]}}}, "required": ["marks"]}
+
+
+def _guess_emphasis(text, n):
+    """Fallback key word: the longest real word, in two of every three segments."""
+    if n % 3 == 2: return ""
+    ws = [w.strip(".,!?:;\"'") for w in text.split()]
+    ws = [w for w in ws if len(w) >= 4]
+    return max(ws, key=len) if ws else ""
+
+
 def transcribe(cl, path, dur, tmp, log):
+    """Exact word timings from the local speech model; the AI only marks filler and key words.
+    Falls back to the AI's own transcription when the local model isn't there."""
+    ws = asr.words(path, log)
+    if ws is not None:
+        segs = asr.segments(ws)
+        if not segs: return []
+        listing = "\n".join(f"{i}: {sg['text']}" for i, sg in enumerate(segs))
+        prompt = ("These are the subtitle segments of a recording (index: text). For each segment give filler=true "
+                  "if an editor would cut it (ums, false starts, a sentence that is repeated right after - keep the "
+                  "LAST, better take - off-topic chatter), and emphasis = the ONE strongest word of the segment "
+                  "copied exactly as written (a key noun/verb/emotion, never a small word like של/את/זה), or empty "
+                  "in about a third of the segments so it stays special.\n\n" + listing)
+        marks = {}
+        try:
+            marks = {m["i"]: m for m in _gen(cl, [prompt], MARK_SCHEMA, log).get("marks", [])}
+        except Exception as e:
+            log(f"marking failed ({e}); guessing key words")
+        for i, sg in enumerate(segs):
+            m = marks.get(i, {})
+            sg["filler"] = bool(m.get("filler", False))
+            em = m.get("emphasis", "") if i in marks else _guess_emphasis(sg["text"], i)
+            sg["emphasis"] = em if em and em in sg["text"] else ""
+        log(f"transcribed {os.path.basename(path)}: {len(segs)} segments, word-exact")
+        return segs
     mp3 = os.path.join(tmp, os.path.basename(path) + ".mp3")
     _sh(["ffmpeg", "-y", "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3])
     f = _upload(cl, mp3)
@@ -119,6 +156,16 @@ def _plan_schema(files, music):
             "query": {"type": "string", "description": "2-4 English words: mood + instrument/genre, e.g. 'calm piano ambient', 'uplifting acoustic guitar', 'emotional cinematic strings', 'happy ukulele'"},
             "volume": {"type": "number"}},
             "required": ["want", "query", "volume"]},
+        "voiceover": {"type": "object", "description": "a narrator speaking over the footage", "properties": {
+            "want": {"type": "boolean"},
+            "voice": {"type": "string", "enum": ["female", "male"]},
+            "language": {"type": "string", "description": "2-letter code of the narration language (he, en, fr, es, de, it, pt)"},
+            "lines": {"type": "array", "items": {"type": "object", "properties": {
+                "clip": {"type": "integer", "description": "index into your clips list: the line starts with this clip"},
+                "text": {"type": "string"},
+                "emphasis": {"type": "string", "description": "the one key word of the line, copied exactly, or empty"}},
+                "required": ["clip", "text", "emphasis"]}}},
+            "required": ["want", "voice", "language", "lines"]},
         "progress_bar": {"type": "boolean"},
         "outro": {"type": ["object", "null"], "properties": {"text": {"type": "string"}, "subtext": {"type": "string"}},
                   "required": ["text", "subtext"]},
@@ -126,7 +173,7 @@ def _plan_schema(files, music):
             "clip": {"type": "integer"}, "at": {"type": "number"}, "text": {"type": "string"}, "subtext": {"type": "string"}},
             "required": ["clip", "at", "text", "subtext"]}},
         "required": ["summary_he", "title", "clips", "look", "subtitles", "subtitle_style", "texts", "lower_thirds",
-                     "music", "stock_music", "progress_bar", "outro", "thumbnail"]}
+                     "music", "stock_music", "voiceover", "progress_bar", "outro", "thumbnail"]}
 
 
 EDITOR_GUIDE = """You are the senior video editor of "Nachman Productions" (נחמן הפקות), an Israeli editing studio.
@@ -168,6 +215,12 @@ Rules:
 - title: for vertical social videos ALWAYS open with a hook title: 3-6 words that make people stay (a question
   or a promise taken from the content, e.g. "הסוד שאף אחד לא מספר"), 2-3 seconds. For events/lessons: the
   event or lesson name. outro: only if useful (e.g. call to action).
+- voiceover: when the footage has no speech (scenery, b-roll, products, a place) and the customer asked for
+  narration/speech/explanation - or the video would clearly be meaningless without it - set want=true and write
+  the narration in the customer's language: short spoken sentences (6-14 words), about 2.3 words per second of
+  the clip(s) they cover, a hook in the first line and a call to action or conclusion in the last. Leave ~0.5 s
+  of air between lines. When there is real speech in the material, want=false (lines empty). The narration gets
+  word-exact karaoke subtitles automatically; add texts for 2-4 key points on top.
 - music: if the customer supplied music, use it. Otherwise, if the studio's library tracks fit, use one. Otherwise
   set music=null and stock_music.want=true with a mood query: the engine downloads a fitting track from a large
   free library by itself. Add music by default (calm/warm under talking, upbeat for energetic content) unless
@@ -260,7 +313,11 @@ def make_recipe(order, media_dir, log=print, tmp=None):
     except Exception as e:
         log(f"review pass failed, keeping the draft: {e}")
     log("plan: " + plan.get("summary_he", ""))
-    r = plan_to_recipe(plan, order, info, transcripts, logo, media_dir)
+    return finish_recipe(plan_to_recipe(plan, order, info, transcripts, logo, media_dir), plan, order, media_dir, log)
+
+
+def finish_recipe(r, plan, order, media_dir, log=print):
+    """Steps after the plan is mapped to the timeline: stock music and narration."""
     sm = plan.get("stock_music") or {}
     if not r.get("music") and sm.get("want") and sm.get("query"):
         name, credit = music_lib.fetch(sm["query"], r.get("_seconds", 60), media_dir, log, seed=order.get("name"))
@@ -269,8 +326,61 @@ def make_recipe(order, media_dir, log=print, tmp=None):
             if credit:
                 r["credits"] = "Music: " + credit
                 r["summary_he"] = (r.get("summary_he", "") + "\n\nקרדיט למוזיקה (חובה לפי הרישיון, אפשר להדביק בתיאור הסרטון): " + credit).strip()
-    r.pop("_seconds", None)
+    vo = plan.get("voiceover") or {}
+    if vo.get("want") and vo.get("lines"):
+        narrate(r, vo, media_dir, log)
+    r.pop("_seconds", None); r.pop("_plan_starts", None)
     return r
+
+
+def narrate(r, vo, media_dir, log):
+    """Speak the plan's narration lines over the edit: one voice file, placed line by line on the timeline,
+    with word-exact subtitles measured on the generated voice."""
+    import generate
+    lang = vo.get("language") if vo.get("language") in generate.VOICES_BY_LANG else "he"
+    total, pstarts = r.get("_seconds", 60), r.get("_plan_starts", [])
+    placed, t_free = [], 0.25
+    for k, ln in enumerate(vo["lines"]):
+        text = (ln.get("text") or "").strip()
+        if not text: continue
+        mp3 = os.path.join(media_dir, f".narr_{k:02d}.mp3")
+        if not generate.speak(text, vo.get("voice", "female"), mp3, log, lang): continue
+        d = edit.probe(mp3)[0]
+        i = ln.get("clip", 0)
+        at = pstarts[i] + 0.3 if 0 <= i < len(pstarts) and pstarts[i] is not None else t_free
+        at = max(at, t_free)
+        if at + d > total - 0.3: at = max(t_free, total - 0.3 - d)
+        if at + d > total + 0.5: log(f"narration line {k} doesn't fit, skipped"); continue
+        placed.append((mp3, at, d, text, ln.get("emphasis", ""))); t_free = at + d + 0.35
+    if not placed:
+        log("narration: no voice produced"); return
+    ins, mix = [], []
+    for j, (mp3, at, _, _, _) in enumerate(placed):
+        ins += ["-i", mp3]; ms = int(at * 1000)
+        mix.append(f"[{j}:a]aresample=48000,aformat=channel_layouts=stereo,adelay={ms}|{ms}[v{j}]")
+    fc = ";".join(mix) + ";" + "".join(f"[v{j}]" for j in range(len(placed))) + \
+        f"amix=inputs={len(placed)}:normalize=0,apad,atrim=0:{total + 1:.3f}[o]"
+    _sh(["ffmpeg", "-y", *ins, "-filter_complex", fc, "-map", "[o]", "-c:a", "pcm_s16le",
+         os.path.join(media_dir, "voiceover.wav")])
+    r["voiceover"] = {"file": "voiceover.wav", "volume": 1.0}
+    for c in r["clips"]:                       # the footage's own sound goes into the background
+        c["volume"] = min(float(c.get("volume", 1)), 0.2)
+    subs = []
+    for mp3, at, d, text, emph in placed:
+        ws = asr.words(mp3, log, language=lang)
+        item = {"start": round(at, 2), "end": round(at + d, 2), "text": text, "emphasis": emph if emph in text else ""}
+        if ws:
+            # keep the script's spelling; take the timing from the recognised words when the counts match
+            tw = text.split()
+            if len(tw) == len(ws):
+                item["words"] = [{"start": round(at + w["start"], 2), "end": round(at + w["end"], 2), "word": t}
+                                 for w, t in zip(ws, tw)]
+            else:
+                item["start"] = round(at + ws[0]["start"], 2); item["end"] = round(at + ws[-1]["end"], 2)
+        subs.append(item)
+    r["subtitles"] = subs
+    if r.get("subtitle_style") not in ("words", "box", "outline", "reels"): r["subtitle_style"] = "words"
+    log(f"narration: {len(placed)} lines")
 
 
 ONCE = ("flash", "blur_in")                 # effects that belong at the start of a clip only
@@ -364,9 +474,14 @@ def plan_to_recipe(plan, order, info, transcripts, logo, media_dir):
                 ms = round(_map_time(clips, starts, i, s0), 2)
                 me = round(min(_map_time(clips, starts, i, e0), starts[i] + durs[i]), 2)
                 key = (c["file"], n)
+                wl = [{"start": round(_map_time(clips, starts, i, w["start"]), 2),
+                       "end": round(_map_time(clips, starts, i, min(w["end"], c.get("end", w["end"]))), 2),
+                       "word": w["word"]} for w in sg.get("words", [])
+                      if w["start"] >= c.get("start", 0) - 0.05 and w["end"] <= c.get("end", 0) + 0.1]
                 if key in prev and prev[key][0] == i - 1:   # the same sentence continues after a removed pause
-                    prev[key][1]["end"] = me; prev[key][0] = i; continue
+                    prev[key][1]["end"] = me; prev[key][1].setdefault("words", []).extend(wl); prev[key][0] = i; continue
                 item = {"start": ms, "end": me, "text": sg["text"].strip(), "emphasis": sg.get("emphasis", "")}
+                if wl: item["words"] = wl
                 prev[key] = [i, item]; subs.append(item)
         subs.sort(key=lambda x: x["start"])
         for a, b in zip(subs, subs[1:]):
@@ -404,4 +519,5 @@ def plan_to_recipe(plan, order, info, transcripts, logo, media_dir):
                       "text": th.get("text", ""), "subtext": th.get("subtext", "")}
     r["summary_he"] = plan.get("summary_he", "")
     r["_seconds"] = total
+    r["_plan_starts"] = [starts[p[0]] if p else None for p in pieces]
     return r

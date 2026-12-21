@@ -46,6 +46,12 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: video-service/requirements.txt
+      - name: Speech model cache (Hebrew word-level transcription)
+        if: steps.check.outputs.go == '1'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: asr-ivrit-ai-whisper-large-v3-turbo-ct2
       - name: Install tools
         if: steps.check.outputs.go == '1'
         run: |

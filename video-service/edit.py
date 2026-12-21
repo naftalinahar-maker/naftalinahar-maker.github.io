@@ -43,7 +43,8 @@ FONTS = os.path.join(HERE, "fonts")
 SIZES = {"reels": (1080, 1920), "story": (1080, 1920), "tiktok": (1080, 1920), "youtube": (1920, 1080),
          "square": (1080, 1080), "portrait": (1080, 1350)}
 FPS = 30
-KEY_COLOR = "&H0032E632"   # the studio's green for key words in subtitles (ASS = &HAABBGGRR)
+KEY_COLOR = "&H0032E632"
+KARAOKE_COLOR = "&H004DE1FF&"   # warm yellow for the word being spoken   # the studio's green for key words in subtitles (ASS = &HAABBGGRR)
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 # intermediate clips: very fast, visually lossless. Final pass: high quality
 MID = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "12"]
@@ -405,35 +406,47 @@ def _bare(w):
 
 
 def word_chunks(seg, max_words=3, max_chars=16):
-    """Split a subtitle into short bursts that follow the speech. Returns (start, end, text, is_key):
-    the segment's key word ("emphasis") gets a burst of its own so it can be shown big."""
-    words = str(seg["text"]).split()
-    if not words: return []
+    """Split a subtitle into short bursts that follow the speech.
+    Returns (start, end, text, is_key, words) where words = [(start, end, word), ...]: exact times when the
+    transcript has word timings, else spread by word length. The segment's key word ("emphasis") gets a burst of
+    its own so it can be shown big."""
     s, e = t2s(seg["start"]), t2s(seg["end"])
+    if seg.get("words"):
+        ws = [(t2s(w["start"]), t2s(w["end"]), w["word"]) for w in seg["words"] if str(w["word"]).strip()]
+    else:
+        txt = str(seg["text"]).split()
+        tot = sum(len(w) + 2 for w in txt) or 1
+        ws, t = [], s
+        for w in txt:
+            d = (e - s) * (len(w) + 2) / tot; ws.append((t, t + d, w)); t += d
+    if not ws: return []
     keys = seg.get("emphasis") or []
     if isinstance(keys, str): keys = [keys]
     keys = {_bare(k) for k in keys if _bare(k)}
     is_key = lambda w: _bare(w) in keys
-    tot = sum(len(w) + 2 for w in words)
-    out, t, i = [], s, 0
-    while i < len(words):
-        if is_key(words[i]):
-            grp = [words[i]]
+    groups, i = [], 0
+    while i < len(ws):
+        if is_key(ws[i][2]):
+            grp = [ws[i]]
         else:
             grp = []
-            for w in words[i:i + max_words]:
-                if is_key(w) or (grp and len(" ".join(grp + [w])) > max_chars): break
+            for w in ws[i:i + max_words]:
+                if is_key(w[2]) or (grp and (len(" ".join(x[2] for x in grp + [w])) > max_chars
+                                              or w[0] - grp[-1][1] > 0.3)): break
                 grp.append(w)
-                if re.search(r"[,.!?:;]$", w): break
-        dur = (e - s) * sum(len(w) + 2 for w in grp) / tot
-        txt = " ".join(grp)
-        key = len(grp) == 1 and is_key(grp[0])
-        if out and not key and not out[-1][3] and len(grp) == 1 and len(_bare(grp[0])) <= 3:
-            ps, _, ptxt, _ = out[-1]   # a lonely little word ("לי", "את") joins the burst before it
-            out[-1] = (ps, t + dur, ptxt + " " + txt, False)
+                if re.search(r"[,.!?:;]$", w[2]): break
+        key = len(grp) == 1 and is_key(grp[0][2])
+        if groups and not key and not groups[-1][1] and len(grp) == 1 and len(_bare(grp[0][2])) <= 3:
+            groups[-1][0].extend(grp)   # a lonely little word ("לי", "את") joins the burst before it
         else:
-            out.append((t, t + dur, txt, key))
-        t += dur; i += len(grp)
+            groups.append([grp, key])
+        i += len(grp)
+    out = []
+    for k, (grp, key) in enumerate(groups):
+        b0 = grp[0][0] if k else min(s, grp[0][0])
+        b1 = groups[k + 1][0][0][0] if k + 1 < len(groups) else max(e, grp[-1][1])
+        if b1 - grp[-1][1] > 0.6: b1 = grp[-1][1] + 0.35   # don't hold text on screen through a pause
+        out.append((b0, max(b1, b0 + 0.12), " ".join(w[2] for w in grp), key, grp))
     return out
 
 
@@ -498,7 +511,18 @@ def build_ass(r, base, W, H, total, path):
     for sb in subs or []:
         if sub_name == "SubWords":
             # house style: short white bursts with a dark outline; the key word pops alone, big and green
-            for s, e, txt, key in word_chunks(sb):
+            for s, e, txt, key, wds in word_chunks(sb):
+                if not key and len(wds) > 1 and r.get("karaoke", True):
+                    # karaoke: the word being spoken lights up (exact when the transcript has word timings)
+                    for k, (w0, w1, _) in enumerate(wds):
+                        a0 = s if k == 0 else w0
+                        a1 = e if k == len(wds) - 1 else wds[k + 1][0]
+                        if a1 - a0 < 0.02: continue
+                        parts = [esc(w) if j != k else f"{{\\c{KARAOKE_COLOR}}}{esc(w)}{{\\c&H00FFFFFF&}}"
+                                 for j, (_, _, w) in enumerate(wds)]
+                        pop = "\\fscx85\\fscy85\\t(0,80,\\fscx100\\fscy100)" if k == 0 else ""
+                        ev.append(f"Dialogue: 0,{ass_time(a0)},{ass_time(a1)},SubWords,,0,0,0,,{{{pop}}}" + " ".join(parts))
+                    continue
                 if key:
                     ev.append(f"Dialogue: 1,{ass_time(s)},{ass_time(e)},SubKey,,0,0,0,,"
                               f"{{\\fscx55\\fscy55\\t(0,110,\\fscx112\\fscy112)\\t(110,200,\\fscx100\\fscy100)}}{esc(txt)}")
@@ -528,7 +552,7 @@ def key_moments(r, base):
     if r.get("subtitle_style", "words") != "words": return []
     out = []
     for sb in subtitle_items(r, base):
-        for s, e, _, key in word_chunks(sb):
+        for s, e, _, key, _ in word_chunks(sb):
             if key: out.append((s, e))
     return out
 
@@ -607,6 +631,11 @@ def finish(clips, r, base, W, H, tmp, out, enc):
     if fi: vf.append(f"fade=t=in:st=0:d={fi}")
     if fo: vf.append(f"fade=t=out:st={max(0, total - fo):.3f}:d={fo}")
     if vf: fc.append(f"{v}{','.join(vf)}[vf]"); v = "[vf]"
+    if r.get("voiceover"):   # narration over the footage (the music below ducks under it)
+        vo = r["voiceover"]; inputs += ["-i", os.path.join(base, vo["file"])]
+        fc.append(f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={vo.get('volume', 1.0)},"
+                  f"apad,atrim=0:{total:.3f}[vo]")
+        fc.append(f"{a}[vo]amix=inputs=2:duration=first:normalize=0[avo]"); a = "[avo]"; idx += 1
     if r.get("music"):
         mu = r["music"]; inputs += ["-stream_loop", "-1", "-i", os.path.join(base, mu["file"])]
         mfo = float(mu.get("fade_out", 3))

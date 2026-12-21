@@ -1,0 +1,20 @@
+{"summary_he": "סרטון רילס על החיים בעיר: קריינות, כותרת הוק, טקסטים ומוזיקה.",
+ "title": {"text": "העיר שאף פעם לא עוצרת", "seconds": 2.8},
+ "look": "pro", "subtitles": true, "subtitle_style": "words",
+ "clips": [
+  {"file": "street.mp4", "start": 2, "end": 14, "speed": 1, "effects": ["zoom_in"], "transition": "fade", "tighten": false},
+  {"file": "street.mp4", "start": 14, "end": 22, "speed": 1, "effects": [], "transition": "dissolve", "tighten": false},
+  {"file": "street.mp4", "start": 30, "end": 40, "speed": 1, "effects": [], "transition": "fade", "tighten": false},
+  {"file": "street.mp4", "start": 55, "end": 66, "speed": 1, "effects": ["zoom_out"], "transition": "fade", "tighten": false}],
+ "texts": [{"clip": 2, "at": 33, "seconds": 2.5, "text": "הרגעים הקטנים", "position": "top", "anim": "pop", "color": "#FFD34D"}],
+ "lower_thirds": [], "music": null,
+ "stock_music": {"want": true, "query": "emotional cinematic piano", "volume": 0.14},
+ "voiceover": {"want": true, "voice": "male", "language": "he", "lines": [
+  {"clip": 0, "text": "תעצרו רגע. מתי בפעם האחרונה באמת הסתכלתם על העיר שלכם?", "emphasis": "העיר"},
+  {"clip": 0, "text": "הרחובות, האנשים, הבניינים הישנים שמספרים סיפור של מאה שנה.", "emphasis": "סיפור"},
+  {"clip": 1, "text": "כל אחד ממהר למקום אחר, עם חלום אחר.", "emphasis": "חלום"},
+  {"clip": 2, "text": "אבל דווקא ברגעים הקטנים, בין רמזור לרמזור, החיים קורים.", "emphasis": "החיים"},
+  {"clip": 3, "text": "אז היום, תאטו קצת ותסתכלו מסביב.", "emphasis": "תאטו"},
+  {"clip": 3, "text": "העיר שלכם יפה יותר ממה שחשבתם.", "emphasis": "יפה"}]},
+ "progress_bar": false, "outro": null,
+ "thumbnail": {"clip": 1, "at": 16, "text": "תאטו רגע", "subtext": ""}}
