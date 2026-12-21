@@ -34,3 +34,14 @@ jobs:
           s=$(date +%s); python $GITHUB_WORKSPACE/video-service/edit.py r.json --out out --preview; e=$(date +%s)
           echo "::notice::4K reels of 61s rendered in $((e-s))s; $(ls -la out | tr '\n' ' ' | cut -c1-300)"
           ffprobe -v error -show_entries stream=width,height -of csv=p=0 out/t-reels.mp4 | head -1 | xargs -I{} echo "::notice::size {}"
+      - name: Music library test
+        run: |
+          mkdir -p /tmp/m && cd $GITHUB_WORKSPACE/video-service
+          python - <<'PY'
+          import music, subprocess
+          for q in ["calm piano ambient", "uplifting acoustic guitar", "emotional cinematic strings"]:
+              name, credit = music.fetch(q, 45, "/tmp/m", log=print)
+              assert name, f"no track for {q}"
+              d = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "/tmp/m/" + name], capture_output=True, text=True).stdout.strip()
+              print(f"::notice::{q} -> {name} ({d}s) credit: {credit or 'none needed'}")
+          PY
