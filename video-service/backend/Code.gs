@@ -89,7 +89,8 @@ function isTrue(v) { return v === true || String(v).toUpperCase() === 'TRUE' || 
 function doGet(e) {
   var p = e.parameter || {};
   try {
-    if (p.action === 'public') return json(publicData());
+    if (p.action === 'public') { sendOrdersLinkOnce(); return json(publicData()); }
+    if (p.action === 'orders') return ordersPage(p);
     if (p.action === 'status') return json(status(p));
     if (p.action === 'owner_paid') return ownerPaid(p);
     if (p.action === 'owner_pkg') return ownerPkg(p);
@@ -107,6 +108,7 @@ function doPost(e) {
   try {
     var a = b.action;
     if (a === 'create') return json(create(b));
+    if (a === 'form_order') return json(formOrder(b));
     if (a === 'more_uploads') return json(moreUploads(b));
     if (a === 'submit') return json(submit(b));
     if (a === 'chunk') return json(chunk(b));
@@ -264,7 +266,7 @@ function paypalVerify(b) {
 }
 
 function ownerPaid(p) {
-  if (p.k !== prop('OWNER_KEY')) return HtmlService.createHtmlOutput('אין הרשאה');
+  if (p.k !== prop('OWNER_KEY')) return ContentService.createTextOutput('אין הרשאה'); // plain text: an HtmlService page would expose google.script.run
   var r = findRow(p.id);
   if (!r) return HtmlService.createHtmlOutput('הזמנה לא נמצאה');
   setF(r, { paid: true });
@@ -445,7 +447,7 @@ function pkgClaim(b) { // customer says they paid; the owner gets a one-click li
 }
 
 function ownerPkg(p) {
-  if (p.k !== prop('OWNER_KEY')) return HtmlService.createHtmlOutput('אין הרשאה');
+  if (p.k !== prop('OWNER_KEY')) return ContentService.createTextOutput('אין הרשאה'); // plain text: an HtmlService page would expose google.script.run
   var r = pkgFind(p.code);
   if (!r) return HtmlService.createHtmlOutput('חבילה לא נמצאה');
   if (!isTrue(r.v[8])) {
@@ -477,3 +479,195 @@ function usePkg(code, orderId) {
     return r.v[0];
   } finally { lock.releaseLock(); }
 }
+
+// ------------------------------------------------------------------ contact-form orders (Nachman edits these himself)
+// The site's form adds a row here. On the private orders page Nachman presses "finished",
+// and the customer gets an e-mail with the PayPal link of the package they ordered.
+var FORM_COLS = ['id', 'created', 'name', 'email', 'filmType', 'size', 'birthday', 'message', 'status', 'sentAt'];
+var FORM_SIZES = { '1': 'סרטון בודד', '10': 'חבילת 10 סרטונים', '20': 'חבילת 20 סרטונים' };
+
+function formSheet() {
+  var ss = SpreadsheetApp.openById(prop('SHEET_ID')), sh = ss.getSheetByName('FormOrders');
+  if (!sh) {
+    sh = ss.insertSheet('FormOrders');
+    sh.getRange(1, 1, 1, FORM_COLS.length).setValues([FORM_COLS]).setFontWeight('bold');
+    sh.setFrozenRows(1); sh.setRightToLeft(true);
+  }
+  return sh;
+}
+function cellText(s, n) { return clean(s, n).trim().replace(/^[=+\-@]+/, ''); } // never let a customer's text become a sheet formula
+function formSize(v) { v = String(v || ''); return /(^|\D)20 סרטונים|^20$/.test(v) ? '20' : /(^|\D)10 סרטונים|^10$/.test(v) ? '10' : '1'; }
+
+function addFormOrder(b) {
+  var email = cellText(b.email, 120);
+  if (!/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(email)) throw new Error('כתובת מייל לא תקינה');
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var id = 'F' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+    formSheet().appendRow([id, new Date(), cellText(b.name, 80), email, cellText(b.film_type, 60), Number(formSize(b['package'])),
+      b.birthday === true, cellText(b.message, 1500), 'new', '']);
+    return id;
+  } finally { lock.releaseLock(); }
+}
+
+function formOrder(b) { // public: called by the site's contact form
+  var c = CacheService.getScriptCache(), n = Number(c.get('form_orders') || 0);
+  if (n >= 60) throw new Error('יותר מדי פניות כרגע'); // spam brake; the EmailJS e-mail still arrives
+  c.put('form_orders', String(n + 1), 3600);
+  addFormOrder(b);
+  return { ok: true };
+}
+
+// PayPal links live in one place only: the site's settings file (edited from the site editor).
+function siteConfig() {
+  var txt = UrlFetchApp.fetch(settings().site_url.replace(/\/?$/, '/') + 'assets/js/site-config.js?t=' + Date.now()).getContentText();
+  return JSON.parse(txt.slice(txt.indexOf('{', txt.indexOf('NP_CONFIG')), txt.lastIndexOf('}') + 1));
+}
+function payOption(cfg, size, birthday) {
+  var pp = cfg.paypalHosted || {}, full = { '1': 20, '10': 180, '20': 350 }[size];
+  var url = size === '1' ? pp.link : (pp.packs || {})[size], price = full;
+  if (birthday) {
+    var pct = Math.max(0, Math.min(90, Number((cfg.birthday || {}).discount || 0)));
+    url = (pp.birthday || {})[size]; price = Math.round(full * (100 - pct)) / 100;
+  }
+  if (!/^https:\/\/www\.paypal\.com\//.test(url || '')) throw new Error('אין קישור PayPal לחבילה הזו בהגדרות האתר');
+  return { url: url, price: price };
+}
+
+function requireOwner(k) { if (!k || k !== prop('OWNER_KEY')) throw new Error('אין הרשאה'); }
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+
+function formList(k) { // called from the orders page
+  requireOwner(k);
+  return formSheet().getDataRange().getValues().slice(1).filter(function (v) { return v[0]; }).reverse().slice(0, 200).map(function (v) {
+    var o = {};
+    FORM_COLS.forEach(function (c, i) { o[c] = v[i] instanceof Date ? Utilities.formatDate(v[i], 'Asia/Jerusalem', 'dd/MM/yyyy HH:mm') : String(v[i]); });
+    o.birthday = isTrue(o.birthday);
+    return o;
+  });
+}
+
+function formAdd(k, b) { requireOwner(k); addFormOrder(b); return formList(k); } // orders that came by WhatsApp or phone
+
+function formAct(k, id, act, opt) { // act: send | paid | reopen
+  requireOwner(k);
+  opt = opt || {};
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var sh = formSheet(), v = sh.getDataRange().getValues(), row = 0;
+    for (var i = 1; i < v.length; i++) if (String(v[i][0]) === String(id)) row = i + 1;
+    if (!row) throw new Error('ההזמנה לא נמצאה');
+    var set = function (col, val) { sh.getRange(row, FORM_COLS.indexOf(col) + 1).setValue(val); };
+    var get = function (col) { return v[row - 1][FORM_COLS.indexOf(col)]; };
+    if (act === 'paid') set('status', 'paid');
+    else if (act === 'reopen') set('status', get('sentAt') ? 'sent' : 'new');
+    else if (act === 'send') {
+      if (get('sentAt') && !opt.again) throw new Error('המייל כבר נשלח להזמנה הזו');
+      var size = formSize(opt.size), pay = payOption(siteConfig(), size, opt.birthday === true);
+      sendPayMail(String(get('email')), String(get('name')), size, pay);
+      set('sentAt', new Date()); set('status', 'sent'); set('size', Number(size)); set('birthday', opt.birthday === true);
+      SpreadsheetApp.flush();
+    } else throw new Error('unknown action');
+  } finally { lock.releaseLock(); }
+  return formList(k);
+}
+
+function sendPayMail(to, name, size, pay) {
+  var hello = 'שלום' + (name ? ' ' + name : ''), what = FORM_SIZES[size] + ' – ₪' + pay.price;
+  MailApp.sendEmail({ to: to, name: 'נחמן הפקות', replyTo: settings().owner_email,
+    subject: '🎬 העריכה הסתיימה! קישור לתשלום – נחמן הפקות',
+    body: hello + ',\nהעריכה של הסרט שלך הסתיימה!\n\nלתשלום (' + what + ') בכרטיס אשראי או PayPal:\n' + pay.url +
+      '\n\nכבר שילמת? אפשר להתעלם מהמייל הזה.\nיש שאלה? פשוט עונים על המייל.\n\nנחמן הפקות',
+    htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px;line-height:1.6">' + esc(hello) + ',<br>העריכה של הסרט שלך הסתיימה! 🎉<br><br>' +
+      'לתשלום בכרטיס אשראי או PayPal (' + esc(what) + '):<br><br>' +
+      '<a href="' + esc(pay.url) + '" style="display:inline-block;font-size:20px;background:#d9480f;color:#fff;padding:12px 26px;border-radius:10px;text-decoration:none">💳 לתשלום ₪' + pay.price + '</a>' +
+      '<br><br>כבר שילמת? אפשר להתעלם מהמייל הזה.<br>יש שאלה? פשוט עונים על המייל.<br><br>נחמן הפקות</div>' });
+}
+
+// The private address of the orders page is e-mailed to the owner once, on the first site visit after this version is deployed.
+function sendOrdersLinkOnce() {
+  if (prop('ORDERS_LINK_SENT', '')) return;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    if (prop('ORDERS_LINK_SENT', '')) return;
+    P().setProperty('ORDERS_LINK_SENT', '1');
+    sendOrdersLink();
+  } catch (e) { P().deleteProperty('ORDERS_LINK_SENT'); } finally { lock.releaseLock(); }
+}
+function sendOrdersLink() { // lost the link? run this from the editor
+  var link = siteConfig().videoBackend + '?action=orders&k=' + prop('OWNER_KEY');
+  MailApp.sendEmail({ to: settings().owner_email, subject: '📋 דף ההזמנות הפרטי שלך – נחמן הפקות',
+    htmlBody: '<div dir="rtl" style="font-family:Arial;font-size:16px;line-height:1.6">כאן נמצאות כל ההזמנות מהטופס באתר.<br>' +
+      'סיימת לערוך? לוחצים "סיימתי" ליד ההזמנה, והלקוח מקבל לבד מייל עם הקישור לתשלום ב-PayPal.<br><br><a href="' + esc(link) + '" style="font-size:20px">📋 לדף ההזמנות</a>' +
+      '<br><br>כדאי לשמור את הקישור במועדפים. הוא סודי, אז לא מעבירים אותו לאף אחד.</div>' });
+}
+
+function ordersPage(p) {
+  if (!p.k || p.k !== prop('OWNER_KEY')) return ContentService.createTextOutput('אין הרשאה');
+  return HtmlService.createHtmlOutput(ORDERS_HTML.replace('__KEY__', function () { return JSON.stringify(p.k); }))
+    .setTitle('ההזמנות של נחמן הפקות').addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+var ORDERS_HTML = `<!doctype html><html dir="rtl" lang="he"><head><style>
+*{box-sizing:border-box}body{margin:0;background:#14100e;color:#f4ede6;font:17px/1.5 Heebo,Arial,sans-serif}
+main{max-width:720px;margin:auto;padding:20px 16px 60px}h1{font-size:26px;margin:0 0 4px}p{margin:6px 0}
+.card,details{background:#211a16;border:1px solid #3a2e27;border-radius:14px;padding:16px;margin:14px 0}
+.top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.name{font-size:20px;font-weight:700}.dim{color:#b8aaa0;font-size:15px}
+.msg{white-space:pre-wrap;overflow-wrap:anywhere}.tag{border-radius:20px;padding:2px 12px;font-size:14px;align-self:flex-start;background:#5c3a12}
+.tag.sent{background:#1d4d7a}.tag.paid{background:#1f6b3f}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+button,select,input,textarea{font:inherit;border-radius:10px;padding:10px 14px;border:1px solid #5a483d;background:#2c231e;color:inherit}
+button{cursor:pointer}button.go{background:#d9480f;border-color:#d9480f;color:#fff;font-weight:700}button:disabled{opacity:.5}
+details input:not([type=checkbox]),details select,details textarea{width:100%;margin:6px 0}summary{cursor:pointer;font-weight:700}
+#note{position:sticky;top:0;padding:10px 16px;text-align:center;font-weight:700;background:#1f6b3f}#note.bad{background:#a32020}#note:empty{display:none}
+</style></head><body><div id="note" role="status"></div><main><h1>📋 ההזמנות שלי</h1>
+<p class="dim">סיימת לערוך? לוחצים "סיימתי", והלקוח מקבל מייל עם הקישור לתשלום.</p>
+<details><summary>➕ הוספת הזמנה מוואטסאפ או מטלפון</summary><form id="add">
+<input name="name" placeholder="שם" required><input name="email" type="email" dir="ltr" placeholder="email" required>
+<select name="package"><option value="1">סרטון בודד</option><option value="10">חבילת 10 סרטונים</option><option value="20">חבילת 20 סרטונים</option></select>
+<textarea name="message" rows="2" placeholder="הערות (רק בשבילך)"></textarea><button class="go">הוספה</button></form></details>
+<div id="list">טוען…</div></main><script>
+var K = __KEY__, note = document.getElementById('note'), list = document.getElementById('list');
+var TAG = { 'new': 'בעריכה', sent: 'נשלח מייל תשלום', paid: 'שולם' };
+function say(t, bad) { note.textContent = t; note.className = bad ? 'bad' : ''; }
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function call(fn, args, okText, done) {
+  var r = google.script.run.withSuccessHandler(function (d) { if (okText) say(okText); draw(d); if (done) done(true); })
+    .withFailureHandler(function (e) { say(e.message || 'משהו השתבש', true); if (done) done(false); });
+  r[fn].apply(r, [K].concat(args));
+}
+function draw(orders) {
+  list.textContent = '';
+  if (!orders.length) list.appendChild(el('p', 'dim', 'עוד אין הזמנות.'));
+  orders.forEach(function (o) {
+    var c = el('section', 'card'), top = el('div', 'top'), who = el('div');
+    who.appendChild(el('div', 'name', o.name || 'בלי שם')); who.appendChild(el('div', 'dim', o.email + ' · ' + o.created));
+    top.appendChild(who); top.appendChild(el('span', 'tag ' + o.status, TAG[o.status] || o.status)); c.appendChild(top);
+    if (o.filmType) c.appendChild(el('p', 'dim', o.filmType));
+    if (o.message) c.appendChild(el('p', 'msg', o.message));
+    if (o.sentAt) c.appendChild(el('p', 'dim', 'המייל נשלח ב-' + o.sentAt));
+    var row = el('div', 'row');
+    if (o.status !== 'paid') {
+      var size = el('select'); size.setAttribute('aria-label', 'חבילה');
+      [['1', 'סרטון בודד'], ['10', '10 סרטונים'], ['20', '20 סרטונים']].forEach(function (x) { var op = el('option', '', x[1]); op.value = x[0]; op.selected = x[0] === o.size; size.appendChild(op); });
+      var lab = el('label', '', ' מחיר יום הולדת 🎂'), bd = el('input'); bd.type = 'checkbox'; bd.checked = o.birthday; lab.insertBefore(bd, lab.firstChild);
+      var go = el('button', o.sentAt ? '' : 'go', o.sentAt ? 'לשלוח שוב' : '✅ סיימתי – שלח מייל תשלום'), again = !!o.sentAt, armed = !again;
+      go.onclick = function () {
+        if (!armed) { armed = true; go.textContent = 'בטוח? לחיצה נוספת תשלח שוב'; return; }
+        go.disabled = true; say('שולח…');
+        call('formAct', [o.id, 'send', { size: size.value, birthday: bd.checked, again: again }], 'המייל נשלח ל-' + o.email, function () { go.disabled = false; });
+      };
+      row.appendChild(size); row.appendChild(lab); row.appendChild(go);
+    }
+    var pd = el('button', '', o.status === 'paid' ? 'ביטול "שולם"' : '💰 שולם');
+    pd.onclick = function () { pd.disabled = true; call('formAct', [o.id, o.status === 'paid' ? 'reopen' : 'paid', {}], 'עודכן', function () { pd.disabled = false; }); };
+    row.appendChild(pd); c.appendChild(row); list.appendChild(c);
+  });
+}
+document.getElementById('add').onsubmit = function (e) {
+  e.preventDefault(); var f = e.target, btn = f.querySelector('button'); btn.disabled = true;
+  call('formAdd', [{ name: f.elements.name.value, email: f.elements.email.value, 'package': f.elements['package'].value, message: f.elements.message.value }], 'ההזמנה נוספה',
+    function (ok) { btn.disabled = false; if (ok) f.reset(); });
+};
+call('formList', []);
+</script></body></html>`;
