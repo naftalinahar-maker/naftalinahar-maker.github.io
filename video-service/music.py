@@ -14,9 +14,15 @@ UA = {"User-Agent": "video-editor/1.0 (+https://github.com)"}
 
 
 def _get(url, timeout=60):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    import time, urllib.error
+    for attempt in range(4):   # the free library rate-limits anonymous use: wait and retry
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 502, 503) or attempt == 3: raise
+            time.sleep(min(30, int(e.headers.get("Retry-After") or 0) or 10 * (attempt + 1)))
 
 
 def search(query, page_size=20):

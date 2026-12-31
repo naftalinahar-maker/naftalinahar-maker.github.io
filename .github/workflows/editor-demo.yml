@@ -1,0 +1,66 @@
+# Before/after demo of the editor on a sample clip, with the real AI (Gemini) + voice + transcription.
+# Runs when this file changes on a claude/* branch; results are uploaded as an artifact.
+name: editor-demo
+on:
+  push:
+    branches: ["claude/**"]
+    paths: [".github/workflows/editor-demo.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install -q -r video-service/requirements.txt
+          pip install -q --no-deps face-detection-tflite==0.6.0
+          git worktree add /tmp/old origin/main
+      - name: Sample clip
+        run: |
+          mkdir -p /tmp/before/media /tmp/after/media
+          curl -sfL -A "Mozilla/5.0" -o /tmp/clip.mp4 "https://videos.pexels.com/video-files/12540157/12540157-hd_1920_1080_60fps.mp4"
+          ls -la /tmp/clip.mp4
+          cp /tmp/clip.mp4 /tmp/before/media/street.mp4; cp /tmp/clip.mp4 /tmp/after/media/street.mp4
+      - name: Edit (before = main, after = this branch)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REQ: "תוסיף דיבור וטקסט וכל מה שצריך כדי שזה ייראה מקצועי. סרטון על החיים בעיר."
+        run: |
+          mkdir -p /tmp/out
+          cp .github/demo/street-plan.json /tmp/plan.json
+          for side in before after; do
+            code=$([ $side = before ] && echo /tmp/old/video-service || echo $GITHUB_WORKSPACE/video-service)
+            ( cd $code && python - "$side" <<'PY'
+          import json, os, sys, ai, edit
+          side = sys.argv[1]; m = f"/tmp/{side}/media"
+          order = {"request": os.environ["REQ"], "formats": ["reels"], "quality": "hd", "name": side}
+          if os.environ.get("GEMINI_API_KEY"):
+              r = ai.make_recipe(order, m, log=print)
+          else:   # no AI key on GitHub: the edit plan is the hand-written one in .github/demo
+              plan = json.load(open("/tmp/plan.json"))
+              dur, ha, w, h = edit.probe(m + "/street.mp4")
+              info = [{"file": "street.mp4", "type": "video", "seconds": round(dur, 2), "width": w, "height": h, "has_audio": ha}]
+              r = ai.plan_to_recipe(plan, order, info, {}, None, m)
+              if hasattr(ai, "finish_recipe"): r = ai.finish_recipe(r, plan, order, m, log=print)
+          json.dump(r, open(f"/tmp/out/{side}.json", "w"), ensure_ascii=False, indent=1)
+          made = edit.render(r, m, f"/tmp/out/{side}", log=print)
+          print("::notice::", side, json.dumps(made))
+          PY
+            ) || echo "::warning::$side failed"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: editor-demo
+          path: |
+            /tmp/out/*.json
+            /tmp/out/*/*.mp4
+            /tmp/out/*/*.jpg
+          retention-days: 5
